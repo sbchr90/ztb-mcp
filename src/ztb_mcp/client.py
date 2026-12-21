@@ -64,12 +64,19 @@ def tls_verify(settings: Settings) -> ssl.SSLContext | bool:
 
     By default, trust what the OS trusts (via truststore). That matters behind TLS inspection,
     e.g. Zscaler Client Connector, where certificates are re-signed by a corporate root CA that is
-    in the macOS/Windows trust store but not in Python's bundled certifi list.
+    in the macOS/Windows trust store but not in Python's bundled certifi list. Where the OS store lacks
+    that CA (a Linux container), ZTB_CA_BUNDLE adds it to the default trust store.
     """
     if not settings.verify_tls:
         return False
     if settings.ca_bundle:
-        return ssl.create_default_context(cafile=settings.ca_bundle)
+        # Additive: the OS defaults plus the extra CA, so it works whether or not traffic is inspected.
+        ctx = ssl.create_default_context()
+        ctx.load_verify_locations(cafile=settings.ca_bundle)
+        # Python 3.13+ enables VERIFY_X509_STRICT, which rejects TLS-inspection roots such as the Zscaler
+        # Root CA ("Basic Constraints of CA cert not marked critical"). Chain and hostname checks stay on.
+        ctx.verify_flags &= ~ssl.VERIFY_X509_STRICT
+        return ctx
     return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
 
 

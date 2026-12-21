@@ -32,8 +32,11 @@ dev = [
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
-markers = ["live: hits the real ZTB tenant (needs ZTB_API_URL and ZTB_API_KEY)"]
-addopts = "-m 'not live'"
+markers = [
+    "live: hits the real ZTB tenant (needs ZTB_API_URL and ZTB_API_KEY)",
+    "docker: runs the ztb-mcp:test image (build it first with docker build -t ztb-mcp:test .)",
+]
+addopts = "-m 'not live and not docker'"
 
 [tool.ruff]
 line-length = 110

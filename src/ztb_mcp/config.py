@@ -15,9 +15,19 @@ class Settings(BaseSettings):
     verify_tls: bool = Field(default=True, description="Verify the API's TLS certificate")
     ca_bundle: str | None = Field(
         default=None,
-        description="Path to a PEM CA bundle to trust instead of the OS trust store "
+        description="Path to a PEM file of extra CAs to trust in addition to the OS trust store "
         "(e.g. the Zscaler root CA inside Docker/CI)",
     )
+
+    @field_validator("api_url", "api_key", mode="before")
+    @classmethod
+    def _strip_quotes(cls, value: object) -> object:
+        # `docker run --env-file` passes KEY="value" with the quotes; dotenv parsing does not.
+        if isinstance(value, str):
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                value = value[1:-1].strip()
+        return value
 
     @field_validator("api_url")
     @classmethod

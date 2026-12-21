@@ -93,7 +93,7 @@ It prints only the tenant name, the token's lifetime and HTTP status codes, neve
 | `ZTB_API_KEY` | *(required)* | API key, exchanged at startup for a short-lived (about 1 h) token |
 | `ZTB_TIMEOUT` | `30` | HTTP timeout in seconds |
 | `ZTB_VERIFY_TLS` | `true` | TLS certificate verification. Leave it on. |
-| `ZTB_CA_BUNDLE` | *(unset)* | PEM file of extra CAs to trust instead of the OS trust store, e.g. a Zscaler root CA inside Docker or CI |
+| `ZTB_CA_BUNDLE` | *(unset)* | PEM file of extra CAs to trust in addition to the default trust store, e.g. a Zscaler root CA inside Docker or CI |
 
 The server reads `.env` from its working directory. The client commands below start it with `uv run --directory <repo>`, so `.env` is found wherever the client runs.
 
@@ -133,6 +133,79 @@ uv run ztb-mcp --transport streamable-http --port 8000
 ```
 
 The HTTP transport has **no authentication yet** and binds to `127.0.0.1` by default. Don't expose it on other interfaces or through a tunnel.
+
+## Run with Docker
+
+The image runs the server on **stdio only**: your MCP client starts the container and talks to it over stdin/stdout. Nothing listens on a port.
+
+### 1. Install a container runtime (macOS)
+
+[Colima](https://github.com/abiosoft/colima) is free and works with the standard `docker` CLI:
+
+```sh
+brew install colima docker docker-buildx
+mkdir -p ~/.docker/cli-plugins
+ln -sfn "$(brew --prefix)/opt/docker-buildx/bin/docker-buildx" ~/.docker/cli-plugins/docker-buildx
+colima start
+```
+
+### 2. Behind Zscaler SSL inspection: export the root CA
+
+Inside a Linux container, the OS trust store doesn't have the Zscaler root CA. Export it once from the macOS keychain into the git-ignored `certs/` folder:
+
+```sh
+mkdir -p certs
+security find-certificate -c "Zscaler Root CA" -p /Library/Keychains/System.keychain > certs/zscaler-root-ca.pem
+```
+
+If `colima start` or `docker build` can't pull base images (`x509: certificate signed by unknown authority`), the Colima VM needs the CA too:
+
+```sh
+colima ssh -- sudo tee /usr/local/share/ca-certificates/zscaler-root-ca.crt < certs/zscaler-root-ca.pem >/dev/null
+colima ssh -- sudo update-ca-certificates
+colima restart
+```
+
+Without SSL inspection, skip this step and leave out the `--secret`, `-v` and `ZTB_CA_BUNDLE` parts below.
+
+### 3. Build
+
+```sh
+docker build -t ztb-mcp --secret id=zscaler_ca,src=certs/zscaler-root-ca.pem .
+```
+
+The CA is passed as a build secret, used only for downloading packages and never stored in the image. `.dockerignore` is an allowlist, so `.env`, `swagger.json` and `protocols/` never reach the build. The image runs as a non-root user.
+
+### 4. Connect a client
+
+The container reads its settings from your `.env` through `--env-file`. The client config holds only the *path* to that file, never the key.
+
+**Claude Code**
+```sh
+claude mcp add ztb -- docker run -i --rm \
+  --env-file /path/to/ztb-mcp/.env \
+  -v /path/to/ztb-mcp/certs/zscaler-root-ca.pem:/certs/ca.pem:ro -e ZTB_CA_BUNDLE=/certs/ca.pem \
+  ztb-mcp
+```
+
+**Codex** (`~/.codex/config.toml`)
+```toml
+[mcp_servers.ztb]
+command = "docker"
+args = [
+  "run", "-i", "--rm",
+  "--env-file", "/path/to/ztb-mcp/.env",
+  "-v", "/path/to/ztb-mcp/certs/zscaler-root-ca.pem:/certs/ca.pem:ro",
+  "-e", "ZTB_CA_BUNDLE=/certs/ca.pem",
+  "ztb-mcp",
+]
+```
+
+Notes:
+- `-i` is required and `-t` must not be used: a terminal (TTY) corrupts the stdio protocol.
+- `ZTB_CA_BUNDLE` adds the CA to the container's default trust store, so the same command also works when traffic isn't inspected.
+- Values passed with `--env-file` are visible to `docker inspect` while the container runs. Anyone who can do that can also read `.env`, so this doesn't widen access, but don't run the server on a shared Docker host.
+- The HTTP transport isn't supported in the container. Don't add `-p` or `--transport streamable-http`: it has no authentication yet.
 
 ## Security
 
@@ -180,7 +253,7 @@ To add a tool:
 - Write tools behind `--enable-write-tools` plus an explicit allowlist, with confirmation for destructive actions. First candidates: acknowledging alarms and acting on recommendations.
 - Workflow tools that answer a whole question in one call, e.g. a site health report.
 - MCP prompts and resources.
-- Authentication for the HTTP transport, and Docker / `uvx` packaging.
+- Authentication for the HTTP transport, and `uvx` packaging. (A local Docker image is done: see [Run with Docker](#run-with-docker).)
 
 ## License
 

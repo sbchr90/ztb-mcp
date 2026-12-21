@@ -1,0 +1,10 @@
+# Allowlist: only what the image build needs. Everything else (.env, swagger.json, protocols/,
+# certs/, .venv, tests) never reaches the build context. Don't loosen this to a denylist.
+*
+!pyproject.toml
+!uv.lock
+!README.md
+!LICENSE
+!src/
+**/__pycache__
+**/*.pyc

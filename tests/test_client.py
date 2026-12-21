@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import httpx
 import pytest
 
@@ -99,3 +101,31 @@ def test_tls_custom_ca_bundle(settings):
 
     ctx = tls_verify(settings.model_copy(update={"ca_bundle": certifi.where()}))
     assert isinstance(ctx, ssl.SSLContext) and ctx.verify_mode == ssl.CERT_REQUIRED
+    assert ctx.cert_store_stats()["x509_ca"] > 0
+
+
+def test_tls_ca_bundle_adds_to_default_store(settings, tmp_path, monkeypatch):
+    """The extra CA is trusted on top of the default store, not instead of it."""
+    import ssl
+
+    import certifi
+
+    from ztb_mcp.client import tls_verify
+
+    # Make the "default store" a known, non-empty bundle and the extra CA a single cert from it.
+    monkeypatch.setenv("SSL_CERT_FILE", certifi.where())
+    pem = Path(certifi.where()).read_text()
+    first = pem[: pem.index("-----END CERTIFICATE-----") + len("-----END CERTIFICATE-----")]
+    first = first[first.index("-----BEGIN CERTIFICATE-----") :]
+    extra = tmp_path / "extra.pem"
+    extra.write_text(first + "\n")
+
+    only_extra = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    only_extra.load_verify_locations(cafile=extra)
+    assert only_extra.cert_store_stats()["x509_ca"] == 1
+
+    ctx = tls_verify(settings.model_copy(update={"ca_bundle": str(extra)}))
+    assert ctx.cert_store_stats()["x509_ca"] > 1
+    # Inspection roots often lack a critical basicConstraints, which strict mode rejects.
+    assert not ctx.verify_flags & ssl.VERIFY_X509_STRICT
+    assert ctx.verify_mode == ssl.CERT_REQUIRED and ctx.check_hostname

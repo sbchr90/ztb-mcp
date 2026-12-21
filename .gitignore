@@ -16,3 +16,7 @@ swagger.json
 
 # Tool protocols contain real tenant data: local only
 protocols/
+
+# Local CA certificates (e.g. the Zscaler root CA for Docker builds): organisation-specific
+certs/
+*.pem
