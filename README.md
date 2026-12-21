@@ -4,8 +4,6 @@
 
 A read-only [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server for the **Zscaler Zero Trust Branch (ZTB)** API. It lets AI assistants such as Claude Code and Codex answer questions about a ZTB tenant: sites, gateways, HA and routing state, tunnels, telemetry, alarms, devices, segmentation policies and Policy Recommender output.
 
-Zscaler's official [zscaler-mcp-server](https://github.com/zscaler/zscaler-mcp-server) covers ZIA, ZPA, ZDX and other services, but not ZTB. This standalone project follows that server's conventions (`ztb_` tool prefix, read-only by default, tool annotations), so it could be contributed there later.
-
 > **Status:** v0.1, read-only. Every tool only reads data; nothing in the server can change your ZTB configuration.
 
 ## What you can ask
