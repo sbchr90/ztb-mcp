@@ -3,6 +3,7 @@
 Offline: dummy credentials are enough, because the server logs in lazily on the first tool call.
 """
 
+import os
 import shutil
 import subprocess
 
@@ -23,6 +24,8 @@ def _image_available() -> bool:
 @pytest.fixture(autouse=True)
 def _need_image():
     if not _image_available():
+        if os.environ.get("ZTB_REQUIRE_DOCKER"):  # CI: a missing image is a failure, not a skip
+            pytest.fail(f"docker or the {IMAGE} image is not available")
         pytest.skip(f"docker or the {IMAGE} image is not available")
 
 

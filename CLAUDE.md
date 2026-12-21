@@ -15,6 +15,7 @@ uv run pytest tests/test_tools_sites.py::test_list_sites_defaults_send_first_pag
 uv run pytest -m live -s                   # tests/test_live.py: every tool once against the real tenant (needs .env)
 uv run ruff format . && uv run ruff check --fix .   # format BEFORE check: line length is 110
 uv run ztb-mcp                             # run the server on stdio
+uv run ztb-mcp --version                   # version comes from pyproject.toml only
 uv run ztb-mcp --transport streamable-http --port 8000   # localhost only, no auth layer yet
 uv run python scripts/check_auth.py        # live login + header probe (prints no secrets)
 uv run python scripts/tool_protocol.py     # live I/O protocol of all tools -> protocols/<date>.md (git-ignored, real tenant data)
@@ -115,6 +116,14 @@ The spec has no host and documents almost no parameter semantics. Before writing
   - ZTB error messages often end in `\n` or are empty; the client trims them.
 - Never expose machine-to-machine endpoints: `/broker/*`, gateway health heartbeats, cert and password-reset acks.
 - In this tenant, site `createdAt`/`updatedAt` are zero dates (`0001-01-01`), so they are excluded from list output.
+
+## Versioning, changelog and contributions
+
+Other people contribute to this repo, so every change follows [CONTRIBUTING.md](CONTRIBUTING.md):
+- **Branch and PR.** `main` is protected. Never commit to it directly: create a branch, push it and open a PR. CI must pass: `lint`, `test (3.12)`, `test (3.15)`, `docker` and `changelog`.
+- **Changelog.** Every user-visible change adds a line under `## [Unreleased]` in `CHANGELOG.md`, in the right Keep a Changelog group (`Added`/`Changed`/`Deprecated`/`Removed`/`Fixed`/`Security`), written for users. Start breaking changes with **Breaking:**. Changes no user would notice (CI, refactors, tests only) get the `skip-changelog` PR label instead.
+- **Version.** It lives only in `pyproject.toml` (`ztb_mcp.__version__`, `--version` and MCP `serverInfo` read it via `importlib.metadata`). Never hard-code it elsewhere, and only bump it in a release PR (steps in CONTRIBUTING.md, Releasing). `tests/test_version.py` checks that the version, the server and `CHANGELOG.md` agree.
+- **SemVer for an MCP server:** the public API is tool names, parameters and output fields, env vars, CLI flags and the Docker entrypoint. Removing or renaming any of these, changing a type, unit or meaning, or making a parameter required is breaking. While below 1.0, breaking changes bump MINOR.
 
 ## Conventions
 

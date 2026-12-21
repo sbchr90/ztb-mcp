@@ -12,6 +12,7 @@ import httpx
 from mcp.server.mcpserver import MCPServer
 from pydantic import ValidationError
 
+from . import __version__
 from .client import ZTBClient
 from .config import Settings
 from .tools import register_all
@@ -33,7 +34,7 @@ def build_server(settings: Settings, *, http_transport: httpx.AsyncBaseTransport
         async with ZTBClient(settings, transport=http_transport) as client:
             yield AppContext(client=client)
 
-    mcp = MCPServer(name="ztb", version="0.1.0", instructions=INSTRUCTIONS, lifespan=lifespan)
+    mcp = MCPServer(name="ztb", version=__version__, instructions=INSTRUCTIONS, lifespan=lifespan)
     logging.getLogger("httpx").setLevel(logging.WARNING)  # it logs every request URL at INFO
     register_all(mcp)
     return mcp
@@ -47,6 +48,7 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1", help="streamable-http only")
     parser.add_argument("--port", type=int, default=8000, help="streamable-http only")
     parser.add_argument("--log-level", default="INFO")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     args = parser.parse_args()
 
     # stdout carries the MCP protocol on stdio, so all logging goes to stderr.
