@@ -1,0 +1,42 @@
+[project]
+name = "ztb-mcp"
+version = "0.1.0"
+description = "MCP server for the Zscaler Zero Trust Branch (ZTB) API"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.29.0",
+    "mcp[cli]>=2.4.0,<3",
+    "pydantic-settings>=2.16.4",
+    "truststore>=0.10.5",
+]
+
+[project.scripts]
+ztb-mcp = "ztb_mcp.server:main"
+
+[build-system]
+requires = ["uv_build>=0.14.0,<0.15.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "respx>=0.23.1",
+    "ruff>=0.17.8",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+markers = ["live: hits the real ZTB tenant (needs ZTB_API_URL and ZTB_API_KEY)"]
+addopts = "-m 'not live'"
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
+ignore = ["SIM108"]  # prefer explicit if/else over ternaries

@@ -1,0 +1,18 @@
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Python / tooling
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+dist/
+
+# ZTB API spec: local reference only, may not be public
+swagger.json
+
+# Tool protocols contain real tenant data: local only
+protocols/

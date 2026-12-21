@@ -1,0 +1,183 @@
+# ztb-mcp
+
+A read-only [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server for the **Zscaler Zero Trust Branch (ZTB)** API. It lets AI assistants such as Claude Code and Codex answer questions about a ZTB tenant: sites, gateways, HA and routing state, tunnels, telemetry, alarms, devices, segmentation policies and Policy Recommender output.
+
+Zscaler's official [zscaler-mcp-server](https://github.com/zscaler/zscaler-mcp-server) covers ZIA, ZPA, ZDX and other services, but not ZTB. This standalone project follows that server's conventions (`ztb_` tool prefix, read-only by default, tool annotations), so it could be contributed there later.
+
+> **Status:** v0.1, read-only. Every tool only reads data; nothing in the server can change your ZTB configuration.
+
+## What you can ask
+
+- "Summarize my active alarms. Which site has the most critical ones?"
+- "Is the HA pair at branch-1 healthy? Which gateway is master?"
+- "How are the WAN link and ZIA tunnels on gw-1 doing over the last 6 hours?"
+- "Which gateways are behind the latest software release?"
+- "What groups is 10.0.0.1 in, and which policy rules apply to it?"
+- "How many devices per OS do we have, and are any flagged as compromised?"
+- "Summarize pending policy recommendations."
+
+## Tools
+
+There are 34 tools, all annotated `readOnlyHint`. List tools return a compact summary in a common format (`items`, `count`, `page`, `limit`, `has_more`), and get tools return the full record.
+
+| Area | Tool | What it returns |
+|---|---|---|
+| **Connection** | `ztb_check_connection` | Logs in and reports which tenant the server is connected to |
+| **Sites** | `ztb_list_sites` | Sites with gateway mode, status and clusters |
+| | `ztb_get_site` | One site, by ID or name: settings plus each cluster's gateways, health, versions and VRRP/BGP state |
+| | `ztb_list_site_sublocations` | ZIA sub-locations synced for a site |
+| **Gateways** | `ztb_list_gateways` | Gateways with health color, operational and VRRP state, version, IPs, site and cluster |
+| | `ztb_get_gateway` | One gateway in full, by ID or name |
+| | `ztb_list_gateway_interfaces` | Interfaces with type, admin and operational state, IP, MAC, speed and byte counters |
+| | `ztb_list_gateway_releases` | Available software releases, newest first |
+| | `ztb_get_cluster` | Cluster configuration: DHCP, DNS, NTP, NAT, WAN monitoring, ZIA tunnel type |
+| | `ztb_list_appliances` | Hardware inventory: serial, model, assignment, sync status |
+| **Routing & HA** | `ztb_get_routing_status` | BGP sessions and peers, site-to-site BGP, OSPF, site-to-site VPN hubs |
+| | `ztb_get_ha_status` | VRRP status and settings, and each member gateway's master/backup role |
+| | `ztb_get_tunnel_status` | A site's DTLS tunnels to ZIA and IPsec tunnels per cluster, with the strongSwan status parsed into IKE/child SAs (state, timers, traffic) |
+| **Telemetry** | `ztb_get_gateway_metrics` | CPU, memory, disk, filesystem, interface traffic, WAN quality, ZIA tunnel latency/loss, service status, QoS and more, summarized as latest/min/avg/max for up to 12 h. Memory and filesystem come in GiB with `used_pct`; services as up/down counts plus any that went down |
+| **Alarms** | `ztb_list_alarms` | Alarms by site, severity and state, newest first |
+| | `ztb_summarize_alarms` | Alarm counts by severity, service, site and gateway, plus the most frequent alarms |
+| **Devices** | `ztb_list_devices` | Discovered devices: IP, MAC, category and type, vendor and model, status, network, protection |
+| | `ztb_get_device` | One device in full: security attributes, IP allocation, base attributes, data sources |
+| | `ztb_list_device_filter_values` | Valid values for device filters (categories, types, …) |
+| | `ztb_summarize_devices` | Device counts grouped by OS, vendor, category, network, site, tag, … |
+| | `ztb_list_compromised_devices` | Devices flagged as active threats |
+| | `ztb_get_device_attributes` | Discovered attributes (mDNS) for a device IP |
+| **Policies** | `ztb_list_group_policies` | Segmentation policies with their rules in order, group names filled in |
+| | `ztb_get_group_policy` | One policy with all rules and hit counts |
+| | `ztb_list_group_policy_rules` | All rules as one ordered list |
+| | `ztb_list_groups` | Groups (devices, networks, domains, ports, zones, …) with members and policy counts |
+| | `ztb_get_group` | One group plus the policies that reference it |
+| | `ztb_find_groups_for_ip` | Every group an IP (and optionally a port) belongs to |
+| | `ztb_list_policy_modules` | Reusable policy modules and the sites they apply to |
+| **Recommendations** | `ztb_list_policy_recommendations`, `ztb_get_policy_recommendation` | Suggested deny policies with justification, confidence and status |
+| | `ztb_list_group_recommendations`, `ztb_get_group_recommendation` | Suggested device and port groups |
+| | `ztb_get_recommendation_metrics` | Recommender counts by status and pending membership changes |
+
+## Requirements
+
+- Python 3.12 or newer
+- [uv](https://docs.astral.sh/uv/)
+- A ZTB tenant and an API key, created in the ZTB admin portal
+
+## Setup
+
+```sh
+git clone <this-repo> ztb-mcp
+cd ztb-mcp
+uv sync
+cp .env.example .env    # then edit .env
+```
+
+Put your tenant's API base URL and API key in `.env`:
+
+```sh
+ZTB_API_URL=https://<your-tenant>-api.goairgap.com
+ZTB_API_KEY=<your API key>
+```
+
+Then check that the server can log in:
+
+```sh
+uv run python scripts/check_auth.py
+```
+
+It prints only the tenant name, the token's lifetime and HTTP status codes, never the key or the token.
+
+### Configuration
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `ZTB_API_URL` | *(required)* | Base URL of the tenant API: scheme and host, no path |
+| `ZTB_API_KEY` | *(required)* | API key, exchanged at startup for a short-lived (about 1 h) token |
+| `ZTB_TIMEOUT` | `30` | HTTP timeout in seconds |
+| `ZTB_VERIFY_TLS` | `true` | TLS certificate verification. Leave it on. |
+| `ZTB_CA_BUNDLE` | *(unset)* | PEM file of extra CAs to trust instead of the OS trust store, e.g. a Zscaler root CA inside Docker or CI |
+
+The server reads `.env` from its working directory. The client commands below start it with `uv run --directory <repo>`, so `.env` is found wherever the client runs.
+
+**Behind Zscaler SSL inspection:** if your machine runs Zscaler Client Connector, TLS traffic is re-signed by a Zscaler root CA. The server uses the operating system's trust store (through [truststore](https://pypi.org/project/truststore/)), so this works on a managed Mac or PC without extra setup. Where that store lacks the CA, set `ZTB_CA_BUNDLE`.
+
+## Connect a client
+
+Replace `/path/to/ztb-mcp` with the absolute path of your clone. The API key stays in `.env`; don't pass it as `--env` or put it in client config files, because those store values in plain text.
+
+**Claude Code**
+```sh
+claude mcp add ztb -- uv run --directory /path/to/ztb-mcp ztb-mcp
+```
+Start a new session and run `/mcp` to check that `ztb` is connected.
+
+**Codex**
+```sh
+codex mcp add ztb -- uv run --directory /path/to/ztb-mcp ztb-mcp
+```
+or add this to `~/.codex/config.toml`:
+```toml
+[mcp_servers.ztb]
+command = "uv"
+args = ["run", "--directory", "/path/to/ztb-mcp", "ztb-mcp"]
+```
+
+**MCP Inspector** (a browser UI for calling tools by hand and seeing the raw protocol messages)
+```sh
+npx @modelcontextprotocol/inspector uv run --directory /path/to/ztb-mcp ztb-mcp
+```
+
+### Transports
+
+```sh
+uv run ztb-mcp                                       # stdio (default), used by the clients above
+uv run ztb-mcp --transport streamable-http --port 8000
+```
+
+The HTTP transport has **no authentication yet** and binds to `127.0.0.1` by default. Don't expose it on other interfaces or through a tunnel.
+
+## Security
+
+- **Read-only:** there are no tools that create, change or delete anything in ZTB.
+- **Redaction:** tokens, keys, passwords, PSKs, activation links and WireGuard keys are removed from every response before it reaches the model, including the tokens ZTB echoes back in its responses.
+- **Excluded endpoints:** login, API-key, terminal-session and certificate-download endpoints are deliberately not exposed as tools.
+- **Input validation:** IDs are checked before they are placed in a request URL, so a crafted ID can't redirect a request to another endpoint.
+- **Secrets stay local:** the API key lives only in the git-ignored `.env` and is never logged.
+
+## Development
+
+```sh
+uv run pytest                                   # unit tests and in-process MCP tests (mocked ZTB API)
+uv run pytest tests/test_tools_alarms.py -k summarize   # a subset
+uv run pytest -m live -s                        # every tool once against your real tenant (needs .env)
+uv run python scripts/tool_protocol.py          # input/output protocol of every tool -> protocols/ (git-ignored)
+uv run ruff format . && uv run ruff check --fix .
+```
+
+Layout:
+
+```
+src/ztb_mcp/
+  server.py     builds the MCP server, CLI and transports
+  config.py     settings from environment variables / .env
+  client.py     ZTB API client: login, token refresh, retries, TLS, errors
+  shaping.py    redaction, field trimming and the common list format
+  tools/        one module per area (sites, gateways, routing, telemetry, alarms,
+                devices, policies, recommendations); _common.py has shared helpers
+tests/          respx-mocked tests per tool area, plus test_live.py
+scripts/        check_auth.py (live login check), find_endpoint.py (search the API spec),
+                tool_protocol.py (live input/output protocol of every tool)
+```
+
+To add a tool:
+1. Find the endpoint with `uv run python scripts/find_endpoint.py <text> -v`. This needs a local copy of the ZTB API spec as `swagger.json` in the repo root; it isn't included in the repo.
+2. Probe the endpoint against a tenant. The spec documents very little about parameter values, paging or response shapes, so check those live.
+3. Add the tool to the matching module in `src/ztb_mcp/tools/`.
+4. Add a mocked test in `tests/test_tools_<area>.py`.
+
+`CLAUDE.md` lists the API quirks found so far and the project's conventions.
+
+## Roadmap
+
+- Write tools behind `--enable-write-tools` plus an explicit allowlist, with confirmation for destructive actions. First candidates: acknowledging alarms and acting on recommendations.
+- Workflow tools that answer a whole question in one call, e.g. a site health report.
+- MCP prompts and resources.
+- Authentication for the HTTP transport, and Docker / `uvx` packaging.
