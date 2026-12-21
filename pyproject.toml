@@ -3,6 +3,8 @@ name = "ztb-mcp"
 version = "0.1.0"
 description = "MCP server for the Zscaler Zero Trust Branch (ZTB) API"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = [
     "httpx>=0.29.0",

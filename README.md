@@ -181,3 +181,7 @@ To add a tool:
 - Workflow tools that answer a whole question in one call, e.g. a site health report.
 - MCP prompts and resources.
 - Authentication for the HTTP transport, and Docker / `uvx` packaging.
+
+## License
+
+MIT, see [LICENSE](LICENSE). This is an independent project, not an official Zscaler product.
