@@ -8,7 +8,8 @@ Examples of what counts:
 - a secret or token reaching tool output or logs;
 - a redaction gap;
 - path injection through a tool parameter;
-- a way to reach write or credential endpoints.
+- a way to reach credential endpoints, or write endpoints that aren't enabled;
+- a write that runs without the confirmation it should need, or with a preview that doesn't match what is sent.
 
 If you find a real API key, token or tenant data committed anywhere in this repository, report it the same way. Never repeat the value in the report.
 
