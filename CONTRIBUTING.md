@@ -1,10 +1,10 @@
 # Contributing to ztb-mcp
 
-Thanks for helping. This is a read-only MCP server for the Zscaler Zero Trust Branch (ZTB) API. Contributions are welcome as issues and pull requests.
+Thanks for helping. This is an MCP server for the Zscaler Zero Trust Branch (ZTB) API, read-only by default. Contributions are welcome as issues and pull requests.
 
 ## Ground rules
 
-- **Read-only.** Every tool must be read-only and annotated `read_only_hint=True`. Write tools are planned behind `--enable-write-tools` plus an allowlist. Please open an issue to discuss one before writing it.
+- **Read-only by default.** Read tools live in `src/ztb_mcp/tools/*.py`, call only `api_get*` and are annotated `READ_ONLY`. Write tools live only in `src/ztb_mcp/tools/write/`, are registered only when enabled with `--enable-write-tools`, and go through `_guard.execute()` (dry run, confirmation, audit). See the write tool rules in [CLAUDE.md](CLAUDE.md). Please open an issue to discuss a new write tool before writing it.
 - **Security rules are non-negotiable.** Read the *Security rules* section of [CLAUDE.md](CLAUDE.md) before your first PR. In short:
   - Never commit secrets, `.env` files, the ZTB `swagger.json`, or real tenant data (customer, site and device names, IPs, IDs). Use placeholders such as `branch-1` or `10.0.0.1`.
   - Every API response goes through `shaping.redact()`. A new endpoint needs a check for sensitive fields.

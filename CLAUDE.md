@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-An MCP server (Python, stdio by default) exposing the Zscaler Zero Trust Branch (ZTB) REST API as curated, **read-only** tools. It is meant to stay upstream-compatible with github.com/zscaler/zscaler-mcp-server conventions: `ztb_<verb>_<resource>` tool names, read-only by default, tool annotations on every tool. `README.md` has the user-facing tool list and setup.
+An MCP server (Python, stdio by default) exposing the Zscaler Zero Trust Branch (ZTB) REST API as curated tools: **read-only by default**, with opt-in write tools (`--enable-write-tools`, `src/ztb_mcp/tools/write/`). It is meant to stay upstream-compatible with github.com/zscaler/zscaler-mcp-server conventions: `ztb_<verb>_<resource>` tool names, read-only by default, tool annotations on every tool. `README.md` has the user-facing tool list and setup.
 
 ## Commands
 
@@ -16,6 +16,7 @@ uv run pytest -m live -s                   # tests/test_live.py: every tool once
 uv run ruff format . && uv run ruff check --fix .   # format BEFORE check: line length is 110
 uv run ztb-mcp                             # run the server on stdio
 uv run ztb-mcp --version                   # version comes from pyproject.toml only
+uv run ztb-mcp --enable-write-tools triage # opt-in write tools: group or tool names, comma-separated (no "all")
 uv run ztb-mcp --transport streamable-http --port 8000   # localhost only, no auth layer yet
 uv run python scripts/check_auth.py        # live login + header probe (prints no secrets)
 uv run python scripts/tool_protocol.py     # live I/O protocol of all tools -> protocols/<date>.md (git-ignored, real tenant data)
@@ -54,7 +55,21 @@ Config comes from `.env` (see `.env.example`): `ZTB_API_URL`, `ZTB_API_KEY`, opt
 - **Validate tool inputs.** Use `Literal[...]` and `Field` constraints. Any value placed into a URL path must be URL-encoded (`urllib.parse.quote(value, safe="")`) or validated against a strict pattern, so an ID like `../../api-key-auth/list` can't redirect the request.
 
 ### Exposure and transport
-- **Read-only by default.** Write tools only behind `--enable-write-tools` plus an explicit allowlist, annotated with `destructive_hint=True` and confirmed via elicitation for deletes.
+- **Read-only by default; write tools are opt-in and guarded.** Every write tool:
+  - lives in `tools/write/` and is listed in its module's `TOOLS` and `GROUP`;
+  - is registered only if named in `--enable-write-tools` (there is no "all" wildcard);
+  - is annotated `read_only_hint=False` with an honest `destructive_hint`/`idempotent_hint`;
+  - goes through `_guard.execute()`. Never call `client.write()` from anywhere else.
+- **Confirmation comes from the user, not the LLM.**
+  - Impactful writes (anything but acknowledge, snooze and similar) set `Plan.confirm=True` and are confirmed via elicitation. The prompt text is built server-side from a fresh GET of the affected objects plus the exact request.
+  - The prompt fails closed on clients without elicitation. `--write-confirmation client` is the operator's explicit opt-out.
+  - Never add a tool parameter such as `confirm: bool` that the LLM can set to skip this.
+- **Plans must be deterministic.** On protocol 2026-07-28 the plan resolver re-runs every round, and the SDK re-asks a question whose text changed. Volatile values (timestamps) go in `Plan.finalize`, not in the body.
+- **Updates are read-modify-write** (`merge_update`): GET the raw object, change only the fields the caller passed, send it back. The raw object never leaves the server, so stored secrets (e.g. the BGP password) survive.
+- **Never take secrets as tool parameters.** Passwords and keys are set in the admin UI. Elicitation must never ask for them either.
+- **Never use mass or "all" endpoints** (`bulkAcknowledgeAll`, `bulkIgnoreAll`, `DELETE /api/v2/group-policies`, `DELETE /api/v3/Staticroute/config/{cluster_id}`, `nac-lite/delete/all`), deprecated endpoints, or machine-to-machine reports. `tests/test_write_framework.py` keeps a denylist; extend it when you find more.
+- **Bulk inputs are capped** at `MAX_IDS` (100) and de-duplicated. Unknown IDs stop the call before anything is sent.
+- **The client never auto-retries a POST/PATCH that may have reached ZTB** (only 429 and connection-not-made). PUT and DELETE may retry 502–504.
 - **TLS:** verification stays on. A certificate error means a trust-store problem, not a reason for `verify=False`: use `truststore`, or `ZTB_CA_BUNDLE`. `ZTB_VERIFY_TLS=false` is for short local debugging only and never goes into committed config or docs.
 - **streamable-http has no authentication layer yet.** It binds to `127.0.0.1` only. Never bind it to `0.0.0.0` or expose it through a tunnel, reverse proxy or container port mapping until MCP authorization and host/origin checks are in place.
 - **Docker:** the image is stdio-only. No `EXPOSE`, never run it with `-p` or the HTTP transport. `.dockerignore` is an allowlist: don't turn it into a denylist, because `.env`, `swagger.json`, `protocols/` and `certs/` must never reach the build context. CA certificates enter the build only as a BuildKit secret (`--secret id=zscaler_ca`), never via `COPY` or `ARG`.
@@ -68,11 +83,19 @@ Config comes from `.env` (see `.env.example`): `ZTB_API_URL`, `ZTB_API_KEY`, opt
 - Structured output depends on the return type. `TypedDict`, Pydantic models and `dict[str, Any]` produce `structured_content` plus an `outputSchema`. A **bare `dict` does not**.
 - `ToolError` is in `mcp.server.mcpserver.exceptions`, and the lifespan state is `ctx.request_context.lifespan_context`.
 - Tests use `mcp.Client(server)`, which connects to an `MCPServer` instance in-process.
+- **Elicitation:** `ctx.elicit()` fails on protocol 2026-07-28 ("no back-channel"), the default between the in-process `Client` and the server. Ask the user through a resolver that returns `Elicit(message, Model)` (`mcp.server.mcpserver.resolve`); `_guard.confirmation_for` does this. Test both modes with `Client(..., mode="legacy")`.
 - When unsure, read the installed source under `.venv/lib/python3.*/site-packages/mcp/`. Run Python from the project root: running it inside the `mcp` package dir makes `mcp/types` shadow the stdlib `types`.
 
 ## Architecture
 
-Request flow: tool function → `tools/_common.api_get()` → `ZTBClient.get()` → `shaping.*` → tool result.
+Request flow (reads): tool function → `tools/_common.api_get()` → `ZTBClient.get()` → `shaping.*` → tool result.
+
+Write flow (`tools/write/`, see the `_guard.py` docstring):
+- A module-level `_plan_x(ctx, <tool args by name>) -> Plan` does the GETs and describes the request.
+- The tool has two hidden parameters filled by SDK resolvers before the body runs: `plan: Annotated[Plan, Resolve(_plan_x)]` and `answer: options.confirmation_for(_plan_x)`, which asks the user via elicitation.
+- The body is `return await execute(ctx, options, plan, answer, dry_run)`.
+- Resolvers work on both protocol generations: a mid-call `elicitation/create`, or an input-required round trip on 2026-07-28+.
+- Write modules must not use `from __future__ import annotations`, because the SDK reads the hidden parameters with `get_type_hints` and can't resolve closure names in strings. `test_enabling_a_group_registers_exactly_its_tools` checks that `plan`/`answer` never appear in the input schema.
 
 - **`server.build_server(settings, http_transport=None)`** creates the `MCPServer`. Its lifespan opens one `ZTBClient` and yields `AppContext(client=...)`, which every tool shares. `http_transport` is the test seam: tests pass the respx-mocked transport (`tests/conftest.py` fixtures `settings`, `api`, `transport`; the `api` fixture pre-wires the login route as `api["login"]`).
 - **`tools/`** has one module per ZTB area (sites, gateways, routing, telemetry, alarms, devices, policies, recommendations, connection), each with `register(mcp)` and listed in `tools/__init__.py: MODULES`. Tools are closures defined inside `register()`. They take `ctx: Context`, describe parameters with `Annotated[..., Field(description=...)]` and use `annotations=READ_ONLY`. The docstring is the tool description the LLM reads, so write it for tool selection, including which other tool supplies the IDs it needs.
@@ -114,6 +137,7 @@ The spec has no host and documents almost no parameter semantics. Before writing
   - `/Gateway/interfaces` needs `gatewayId` or `siteID`.
   - Argus metrics reject ranges over 12 h. Steps are 1 min, or 10 min for QoS.
   - ZTB error messages often end in `\n` or are empty; the client trims them.
+  - Bulk alarm and threat actions need `action_taken_user` and `action_taken_time`. The time **must** be `MM/DD/YYYY HH:MM` in UTC (Go layout `01/02/2006 15:04`). ISO 8601 or seconds get HTTP 400, and ZTB returns it as ISO UTC afterwards.
 - Never expose machine-to-machine endpoints: `/broker/*`, gateway health heartbeats, cert and password-reset acks.
 - In this tenant, site `createdAt`/`updatedAt` are zero dates (`0001-01-01`), so they are excluded from list output.
 
@@ -127,7 +151,8 @@ Other people contribute to this repo, so every change follows [CONTRIBUTING.md](
 
 ## Conventions
 
-- Every tool must be read-only for now. `tests/test_server.py::test_all_tools_are_read_only` enforces the `ztb_` prefix and `read_only_hint`. Write tools are planned behind `--enable-write-tools` plus an allowlist, with `destructive_hint`.
+- Read tools (`tools/*.py`) must be read-only. `tests/test_server.py::test_all_tools_are_read_only` enforces the `ztb_` prefix and `read_only_hint` on the default server. `test_read_modules_never_write` checks statically that they never call `write()`.
+- Write tool tests go in `tests/test_write_<group>.py`. Use `Client(build_server(..., write_tools=resolve("<group>")), elicitation_callback=...)`. Assert the exact method, path and body, and whether a prompt was shown. The shared rails (dry run, decline/cancel, fail-closed, both protocol modes, retries) are covered once in `tests/test_write_framework.py`.
 - Tool tests go in `tests/test_tools_<area>.py`. They call the tool through `Client(build_server(...))`, assert the exact upstream query params, and assert that sensitive values are absent from `result.content[0].text`.
 - Ruff ignores `SIM108` on purpose: use explicit if/else rather than ternaries.
 - Log to stderr only. stdout is the MCP protocol channel on stdio.

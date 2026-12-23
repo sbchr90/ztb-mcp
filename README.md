@@ -2,9 +2,9 @@
 
 [![CI](https://github.com/sbchr90/ztb-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/sbchr90/ztb-mcp/actions/workflows/ci.yml)
 
-A read-only [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server for the **Zscaler Zero Trust Branch (ZTB)** API. It lets AI assistants such as Claude Code and Codex answer questions about a ZTB tenant: sites, gateways, HA and routing state, tunnels, telemetry, alarms, devices, segmentation policies and Policy Recommender output.
+A [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server for the **Zscaler Zero Trust Branch (ZTB)** API, read-only by default. It lets AI assistants such as Claude Code and Codex answer questions about a ZTB tenant: sites, gateways, HA and routing state, tunnels, telemetry, alarms, devices, segmentation policies and Policy Recommender output.
 
-> **Status:** v0.1, read-only. Every tool only reads data; nothing in the server can change your ZTB configuration.
+> **Status:** read-only by default. Started without flags, no tool can change your ZTB configuration. Opt-in [write tools](#write-tools-opt-in) for triage (alarms, compromised devices, Policy Recommender decisions) can be enabled per group or per tool, and impactful changes ask you to confirm.
 
 ## What you can ask
 
@@ -18,7 +18,7 @@ A read-only [Model Context Protocol](https://modelcontextprotocol.io) (MCP) serv
 
 ## Tools
 
-There are 34 tools, all annotated `readOnlyHint`. List tools return a compact summary in a common format (`items`, `count`, `page`, `limit`, `has_more`), and get tools return the full record.
+There are 34 read tools, all annotated `readOnlyHint`, plus opt-in [write tools](#write-tools-opt-in). List tools return a compact summary in a common format (`items`, `count`, `page`, `limit`, `has_more`), and get tools return the full record.
 
 | Area | Tool | What it returns |
 |---|---|---|
@@ -134,6 +134,43 @@ uv run ztb-mcp --transport streamable-http --port 8000
 
 The HTTP transport has **no authentication yet** and binds to `127.0.0.1` by default. Don't expose it on other interfaces or through a tunnel.
 
+## Write tools (opt-in)
+
+Write tools are **off by default** and invisible to the agent until you enable them when starting the server. Name **groups** or single **tools**, comma-separated. There is deliberately no "all".
+
+```sh
+uv run ztb-mcp --enable-write-tools triage
+uv run ztb-mcp --enable-write-tools ztb_acknowledge_alarms,ztb_snooze_policy_recommendations
+```
+
+| Group | Tool | What it does | Asks you to confirm |
+|---|---|---|---|
+| `triage` | `ztb_acknowledge_alarms` | Move active alarms to the acknowledged list | no |
+| | `ztb_ignore_alarms` | Dismiss alarms (removed from both lists) | yes |
+| | `ztb_acknowledge_compromised_devices` | Acknowledge compromised-device threats | no |
+| | `ztb_ignore_compromised_devices` | Dismiss compromised-device threats | yes |
+| | `ztb_approve_policy_recommendations` | Push recommended deny policies to ZTB (enforced) | yes |
+| | `ztb_reject_policy_recommendations` | Reject recommendations permanently | yes |
+| | `ztb_snooze_policy_recommendations` | Postpone recommendations for 1–365 days | no |
+| | `ztb_approve_group_recommendation` | Push a recommended allow group to ZTB | yes |
+| | `ztb_reject_group_recommendation` | Dismiss a group recommendation permanently | yes |
+
+How they protect your tenant:
+- **Confirmation by you, not the model.** Impactful tools show a confirmation prompt (MCP *elicitation*) before anything is sent. The server builds it from a fresh read of the affected objects, plus the exact request. If you decline, nothing changes and the tool tells the agent not to retry.
+- **Fails closed.** If your MCP client can't show confirmation prompts, these tools refuse to run. Claude Code and Codex support them. If yours doesn't, or its prompts don't work, start the server with `--write-confirmation client`. The server then relies on your client's own per-tool approval prompt, which shows only the tool arguments, not the server's preview. Don't combine that with auto-approving the tools.
+- **Dry run.** Every write tool takes `dry_run: true`, which returns the planned request and the current state without changing anything.
+- **Checked targets.** IDs are looked up first: an unknown ID stops the call before anything is sent. Each call accepts at most 100 IDs, and endpoints that act on "all" items are never used.
+- **No blind retries.** A POST or PATCH that may have reached ZTB is never sent twice automatically.
+- **Audit log.** Each write logs one line to stderr: tool, method, path, target IDs and outcome, never the request body.
+
+With a client, add the flag to the server command, for example:
+```sh
+claude mcp add ztb -- uv run --directory /path/to/ztb-mcp ztb-mcp --enable-write-tools triage
+```
+With Docker, put it after the image name (`… ztb-mcp --enable-write-tools triage`).
+
+Alarm and threat actions are recorded in ZTB as taken by `ztb-mcp`.
+
 ## Run with Docker
 
 The image runs the server on **stdio only**: your MCP client starts the container and talks to it over stdin/stdout. Nothing listens on a port.
@@ -209,7 +246,7 @@ Notes:
 
 ## Security
 
-- **Read-only:** there are no tools that create, change or delete anything in ZTB.
+- **Read-only by default:** without `--enable-write-tools`, no tool can create, change or delete anything in ZTB. Write tools are opt-in, confirmed by you and logged; see [Write tools](#write-tools-opt-in).
 - **Redaction:** tokens, keys, passwords, PSKs, activation links and WireGuard keys are removed from every response before it reaches the model, including the tokens ZTB echoes back in its responses.
 - **Excluded endpoints:** login, API-key, terminal-session and certificate-download endpoints are deliberately not exposed as tools.
 - **Input validation:** IDs are checked before they are placed in a request URL, so a crafted ID can't redirect a request to another endpoint.
@@ -235,6 +272,7 @@ src/ztb_mcp/
   shaping.py    redaction, field trimming and the common list format
   tools/        one module per area (sites, gateways, routing, telemetry, alarms,
                 devices, policies, recommendations); _common.py has shared helpers
+  tools/write/  opt-in write tools; _guard.py: gating, confirmation, dry run, audit
 tests/          respx-mocked tests per tool area, plus test_live.py
 scripts/        check_auth.py (live login check), find_endpoint.py (search the API spec),
                 tool_protocol.py (live input/output protocol of every tool)
@@ -250,7 +288,7 @@ To add a tool:
 
 ## Roadmap
 
-- Write tools behind `--enable-write-tools` plus an explicit allowlist, with confirmation for destructive actions. First candidates: acknowledging alarms and acting on recommendations.
+- More write tool groups, using the same opt-in and confirmation model: device inventory, operational actions (HA switchover, ransomware kill state, upgrades, speed tests), groups and policies, and network config (VLANs, BGP peers, static routes).
 - Workflow tools that answer a whole question in one call, e.g. a site health report.
 - MCP prompts and resources.
 - Authentication for the HTTP transport, and `uvx` packaging. (A local Docker image is done: see [Run with Docker](#run-with-docker).)

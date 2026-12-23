@@ -7,6 +7,19 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Opt-in write tools, off by default. `--enable-write-tools` takes group or tool names; unknown names stop the server.
+- The `triage` group:
+  - acknowledge or ignore alarms;
+  - acknowledge or ignore compromised-device threats;
+  - approve, reject or snooze policy recommendations;
+  - approve or reject group recommendations.
+- Confirmation prompts (MCP elicitation) before impactful writes, built from a fresh read of the affected objects. Writes fail closed on clients without prompt support. `--write-confirmation client` relies on the client's own tool approval instead.
+- `dry_run` on every write tool, and an audit log line on stderr for every write.
+
+### Changed
+- Server instructions now state whether write tools are enabled.
+
 ## [0.1.0] - 2026-12-21
 
 First release.

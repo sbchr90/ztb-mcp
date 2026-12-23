@@ -4,7 +4,8 @@ Responsibilities:
 - Log in with the API key (POST /api/v3/api-key-auth/login) and cache the delegate token,
   sent as `authorization: Bearer <token>` (tokens last ~1 hour).
 - Refresh the token shortly before it expires, and log in again once after a 401.
-- Retry transient failures (429, 502-504, network errors) with backoff.
+- Retry transient failures with backoff. Reads (and idempotent PUT/DELETE) retry 429, 502-504 and
+  network errors; POST/PATCH retry only when the server cannot have acted (429, connection not made).
 - Turn HTTP and envelope errors into a single ZTBError type.
 
 It never logs or returns the API key or the token.
@@ -29,6 +30,10 @@ logger = logging.getLogger(__name__)
 
 LOGIN_PATH = "/api/v3/api-key-auth/login"
 RETRY_STATUSES = {429, 502, 503, 504}
+WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+IDEMPOTENT_METHODS = frozenset({"GET", "PUT", "DELETE"})
+# Errors raised before the request reached the server: safe to retry even for POST/PATCH.
+_NOT_SENT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 MAX_ATTEMPTS = 3
 TOKEN_REFRESH_MARGIN_S = 60
 
@@ -143,6 +148,7 @@ class ZTBClient:
                 LOGIN_PATH,
                 json={"api_key": self._settings.api_key.get_secret_value()},
                 authenticated=False,
+                safe_to_repeat=True,  # a login only issues a token, so repeating it is harmless
             )
             if response.status_code >= 400:
                 raise ZTBError(
@@ -162,9 +168,21 @@ class ZTBClient:
     # ---- requests -----------------------------------------------------------------------
 
     async def _send(
-        self, method: str, path: str, *, authenticated: bool = True, **kwargs: Any
+        self,
+        method: str,
+        path: str,
+        *,
+        authenticated: bool = True,
+        safe_to_repeat: bool | None = None,
+        **kwargs: Any,
     ) -> httpx.Response:
-        """Send one request, retrying transient failures. Does not handle 401."""
+        """Send one request, retrying transient failures. Does not handle 401.
+
+        A POST or PATCH that may have reached the server is never resent: a 502 or a read timeout
+        doesn't say whether ZTB applied the change, and applying it twice could duplicate objects.
+        """
+        idempotent = method in IDEMPOTENT_METHODS if safe_to_repeat is None else safe_to_repeat
+        retry_statuses = RETRY_STATUSES if idempotent else {429}
         for attempt in range(1, MAX_ATTEMPTS + 1):
             headers = {}
             if authenticated:
@@ -172,11 +190,12 @@ class ZTBClient:
             try:
                 response = await self._http.request(method, path, headers=headers, **kwargs)
             except httpx.TransportError as exc:
-                if attempt == MAX_ATTEMPTS:
+                retryable = idempotent or isinstance(exc, _NOT_SENT_ERRORS)
+                if attempt == MAX_ATTEMPTS or not retryable:
                     raise ZTBError(f"Could not reach the ZTB API: {exc}", path=path) from exc
                 await asyncio.sleep(0.5 * 2 ** (attempt - 1))
                 continue
-            if response.status_code in RETRY_STATUSES and attempt < MAX_ATTEMPTS:
+            if response.status_code in retry_statuses and attempt < MAX_ATTEMPTS:
                 retry_after = response.headers.get("retry-after", "")
                 delay = float(retry_after) if retry_after.isdigit() else 0.5 * 2 ** (attempt - 1)
                 await asyncio.sleep(min(delay, 10))
@@ -215,3 +234,22 @@ class ZTBClient:
         """GET a path. Params whose value is None are dropped."""
         clean = {k: v for k, v in (params or {}).items() if v is not None}
         return await self.request("GET", path, params=clean)
+
+    async def write(
+        self,
+        method: str,
+        path: str,
+        *,
+        json: Any = None,
+        params: dict[str, Any] | None = None,
+    ) -> Any:
+        """Send a changing request (POST, PUT, PATCH, DELETE). Only write tools call this."""
+        method = method.upper()
+        if method not in WRITE_METHODS:
+            raise ValueError(f"not a write method: {method}")
+        kwargs: dict[str, Any] = {}
+        if json is not None:
+            kwargs["json"] = json
+        if params:
+            kwargs["params"] = {k: v for k, v in params.items() if v is not None}
+        return await self.request(method, path, **kwargs)
