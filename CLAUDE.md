@@ -146,7 +146,13 @@ The spec has no host and documents almost no parameter semantics. Before writing
 Other people contribute to this repo, so every change follows [CONTRIBUTING.md](CONTRIBUTING.md):
 - **Branch and PR.** `main` is protected. Never commit to it directly: create a branch, push it and open a PR. CI must pass: `lint`, `test (3.12)`, `test (3.15)`, `docker` and `changelog`.
 - **Changelog.** Every user-visible change adds a line under `## [Unreleased]` in `CHANGELOG.md`, in the right Keep a Changelog group (`Added`/`Changed`/`Deprecated`/`Removed`/`Fixed`/`Security`), written for users. Start breaking changes with **Breaking:**. Changes no user would notice (CI, refactors, tests only) get the `skip-changelog` PR label instead.
-- **Version.** It lives only in `pyproject.toml` (`ztb_mcp.__version__`, `--version` and MCP `serverInfo` read it via `importlib.metadata`). Never hard-code it elsewhere, and only bump it in a release PR (steps in CONTRIBUTING.md, Releasing). `tests/test_version.py` checks that the version, the server and `CHANGELOG.md` agree.
+- **Version.** It lives only in `pyproject.toml` (`ztb_mcp.__version__`, `--version` and MCP `serverInfo` read it via `importlib.metadata`). Never hard-code it elsewhere. `tests/test_version.py` checks that the version, the server and `CHANGELOG.md` agree.
+- **Every PR is released when it merges** (CONTRIBUTING.md, Releasing). Before the user merges a PR that has a changelog entry, add a last commit to it that:
+  - checks and updates the README (tool tables and counts, flags, Status line, Roadmap);
+  - sets the next SemVer version in `pyproject.toml` and runs `uv lock`;
+  - moves the `Unreleased` entries under `## [X.Y.Z] - YYYY-MM-DD`, with a new empty `Unreleased` above it and updated compare links.
+
+  `skip-changelog` PRs don't bump the version. After the merge, offer to tag `vX.Y.Z` and publish the GitHub release. Never merge yourself.
 - **SemVer for an MCP server:** the public API is tool names, parameters and output fields, env vars, CLI flags and the Docker entrypoint. Removing or renaming any of these, changing a type, unit or meaning, or making a parameter required is breaking. While below 1.0, breaking changes bump MINOR.
 
 ## Conventions
