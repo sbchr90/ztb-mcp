@@ -7,6 +7,40 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `ztb_get_group_policy_rule`: one policy rule in full, with group names resolved.
+- `ztb_get_cluster` takes a `cluster_id` as an alternative to `cluster_name` + `site_name`. The cluster's site is checked and returned as `site_id` and `site_name`.
+- `ztb_check_connection` returns `tenant_ref`, a stable opaque tenant identifier, and `tenant_ref_source`.
+- `ztb_get_ha_status` returns `meta`: `complete`, `retrieved_at`, and `source_time` (the oldest member poll time).
+- Policy rules show the typed group IDs (`src_group_id`, `dst_group_id`, …) next to the `"<name> (id N)"` strings. They also list wildcards in `any` and unknown groups in `unresolved`, and responses say whether every name was found (`complete`).
+- `ztb_list_group_policy_rules` returns `order` and each rule's `policy_sequence`.
+- Combined tools (`ztb_get_routing_status`, `ztb_get_ha_status`, `ztb_get_tunnel_status`, `ztb_get_site`, `ztb_get_group`) report each part's `availability` (`ok`, `empty`, `not_configured`, `unsupported`, `unavailable`) and an `errors` map.
+- `ztb_get_group` sets `members_truncated` when ZTB returns fewer members than it counts.
+- Write tools:
+  - a dry run returns a `plan_id`, and `expected_plan_id` refuses the real call if the plan changed since then;
+  - results add `phase`, `plan_id`, `operation_id`, `tenant_ref`, `targets` and, where available, `warnings`, `diff`, `results` and `verify_with`. `status` keeps its three values;
+  - every plan is bound to the tenant it was built for, and a call is blocked if the server is now logged in to another one;
+  - after a lost response (timeout, 5xx), alarm actions read the alarms back and report `verified` or "not applied" instead of guessing. Nothing is resent.
+- Write group names reserved for later tools: `configuration`, `groups`, `policies`, `routing`, `upgrades`, `recovery`, `diagnostics`.
+
+### Changed
+- `ztb_get_ha_status` reads the cluster's site and pages through that site's gateways. An unknown `cluster_id` is now an error instead of an empty member list.
+- A failing endpoint in a combined tool no longer fails the whole tool: the part is reported as `unavailable`, with the error in `errors`.
+- `ztb_get_group_policy` returns the full policy and rule records: `template_id`, `rks`, `is_module`, `disable_log_throttling`, rule `updated_at`, `module_rule_id`, zone types, and negation flags that are off.
+- Write tools reject arguments they don't have, instead of ignoring them.
+- A write confirmation lists every target and is never cut off. A change too large to review in one prompt is blocked with a request to split it.
+- After you confirm a write, the server reads the objects again and sends nothing if they changed while you were reading.
+- The write audit log is one JSON line per call, with time, operation ID, tenant reference and plan ID. It is no longer silenced by `--log-level WARNING` or higher, and it also records dry runs and blocked calls.
+- Write requests are retried after a 502–504 or a lost response only if repeating them is harmless (ignoring alarms or threats). Other PUT and DELETE requests are no longer retried automatically.
+- Log lines on stderr now start with a timestamp.
+
+### Fixed
+- `ztb_get_ha_status` missed cluster members beyond the first 200 gateways of the tenant.
+- Site names in `ztb_list_gateways` and the cluster-to-site mapping covered only the first 200 sites, and a cluster listed under two sites was silently assigned to one of them. Such clusters are now left unresolved, with a warning.
+- Policy tools resolved only the first 1000 groups, and showed groups outside that page as `group N`. Names now come from the rule itself, every page of the group list, or a per-group lookup.
+- `ztb_list_group_policy_rules` ordered policies by ID instead of by the policy order.
+- Paging stops when the API repeats a page instead of reading it again up to the page limit, and the result says it is incomplete.
+
 ## [0.2.0] - 2026-12-23
 
 ### Added

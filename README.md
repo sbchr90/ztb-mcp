@@ -18,11 +18,11 @@ A [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server for the
 
 ## Tools
 
-There are 34 read tools, all annotated `readOnlyHint`, plus opt-in [write tools](#write-tools-opt-in). List tools return a compact summary in a common format (`items`, `count`, `page`, `limit`, `has_more`), and get tools return the full record.
+There are 35 read tools, all annotated `readOnlyHint`, plus opt-in [write tools](#write-tools-opt-in). List tools return a compact summary in a common format (`items`, `count`, `page`, `limit`, `has_more`, plus `warnings` when the data is incomplete), and get tools return the full record. Tools that combine several endpoints report each part's `availability` (`ok`, `empty`, `not_configured`, `unsupported` or `unavailable`), so one failing endpoint doesn't fail the whole answer.
 
 | Area | Tool | What it returns |
 |---|---|---|
-| **Connection** | `ztb_check_connection` | Logs in and reports which tenant the server is connected to |
+| **Connection** | `ztb_check_connection` | Logs in and reports which tenant the server is connected to, with a stable opaque `tenant_ref` |
 | **Sites** | `ztb_list_sites` | Sites with gateway mode, status and clusters |
 | | `ztb_get_site` | One site, by ID or name: settings plus each cluster's gateways, health, versions and VRRP/BGP state |
 | | `ztb_list_site_sublocations` | ZIA sub-locations synced for a site |
@@ -30,10 +30,10 @@ There are 34 read tools, all annotated `readOnlyHint`, plus opt-in [write tools]
 | | `ztb_get_gateway` | One gateway in full, by ID or name |
 | | `ztb_list_gateway_interfaces` | Interfaces with type, admin and operational state, IP, MAC, speed and byte counters |
 | | `ztb_list_gateway_releases` | Available software releases, newest first |
-| | `ztb_get_cluster` | Cluster configuration: DHCP, DNS, NTP, NAT, WAN monitoring, ZIA tunnel type |
+| | `ztb_get_cluster` | Cluster configuration, by cluster ID or by cluster and site name: DHCP, DNS, NTP, NAT, WAN monitoring, ZIA tunnel type |
 | | `ztb_list_appliances` | Hardware inventory: serial, model, assignment, sync status |
 | **Routing & HA** | `ztb_get_routing_status` | BGP sessions and peers, site-to-site BGP, OSPF, site-to-site VPN hubs |
-| | `ztb_get_ha_status` | VRRP status and settings, and each member gateway's master/backup role |
+| | `ztb_get_ha_status` | VRRP status and settings, and every member gateway's ID, master/backup role, health and last poll time, with `meta` (complete, retrieved_at, source_time) |
 | | `ztb_get_tunnel_status` | A site's DTLS tunnels to ZIA and IPsec tunnels per cluster, with the strongSwan status parsed into IKE/child SAs (state, timers, traffic) |
 | **Telemetry** | `ztb_get_gateway_metrics` | CPU, memory, disk, filesystem, interface traffic, WAN quality, ZIA tunnel latency/loss, service status, QoS and more, summarized as latest/min/avg/max for up to 12 h. Memory and filesystem come in GiB with `used_pct`; services as up/down counts plus any that went down |
 | **Alarms** | `ztb_list_alarms` | Alarms by site, severity and state, newest first |
@@ -44,9 +44,10 @@ There are 34 read tools, all annotated `readOnlyHint`, plus opt-in [write tools]
 | | `ztb_summarize_devices` | Device counts grouped by OS, vendor, category, network, site, tag, … |
 | | `ztb_list_compromised_devices` | Devices flagged as active threats |
 | | `ztb_get_device_attributes` | Discovered attributes (mDNS) for a device IP |
-| **Policies** | `ztb_list_group_policies` | Segmentation policies with their rules in order, group names filled in |
-| | `ztb_get_group_policy` | One policy with all rules and hit counts |
-| | `ztb_list_group_policy_rules` | All rules as one ordered list |
+| **Policies** | `ztb_list_group_policies` | Segmentation policies with their rules in order, group names and typed group IDs filled in |
+| | `ztb_get_group_policy` | One policy in full (template, module ownership, ransomware kill state, every rule field) with hit counts |
+| | `ztb_get_group_policy_rule` | One rule in full, group names resolved |
+| | `ztb_list_group_policy_rules` | All rules as one list in evaluation order (policy order, then sequence) |
 | | `ztb_list_groups` | Groups (devices, networks, domains, ports, zones, …) with members and policy counts |
 | | `ztb_get_group` | One group plus the policies that reference it |
 | | `ztb_find_groups_for_ip` | Every group an IP (and optionally a port) belongs to |
@@ -54,6 +55,8 @@ There are 34 read tools, all annotated `readOnlyHint`, plus opt-in [write tools]
 | **Recommendations** | `ztb_list_policy_recommendations`, `ztb_get_policy_recommendation` | Suggested deny policies with justification, confidence and status |
 | | `ztb_list_group_recommendations`, `ztb_get_group_recommendation` | Suggested device and port groups |
 | | `ztb_get_recommendation_metrics` | Recommender counts by status and pending membership changes |
+
+In policy rules, each group reference shows as `"<name> (id N)"` next to the typed ID (`src_group_id` and so on). A wildcard (ZTB stores it as ID 0) is listed in the rule's `any`; an ID no group was found for is listed in `unresolved`, and the response's `complete` is then `false`. ZTB rules have no enabled/disabled flag. Policies have no sequence field, so their evaluation order is taken to be the order the API lists them in.
 
 ## Requirements
 
@@ -156,12 +159,18 @@ uv run ztb-mcp --enable-write-tools ztb_acknowledge_alarms,ztb_snooze_policy_rec
 | | `ztb_reject_group_recommendation` | Dismiss a group recommendation permanently | yes |
 
 How they protect your tenant:
-- **Confirmation by you, not the model.** Impactful tools show a confirmation prompt (MCP *elicitation*) before anything is sent. The server builds it from a fresh read of the affected objects, plus the exact request. If you decline, nothing changes and the tool tells the agent not to retry.
+- **Confirmation by you, not the model.** Impactful tools show a confirmation prompt (MCP *elicitation*) before anything is sent. The server builds it from a fresh read of the affected objects, plus the exact request and its plan ID. If you decline, nothing changes and the tool tells the agent not to retry. After you confirm, the server reads the objects again and sends nothing if they changed while you were reading.
+- **Never a cut-off prompt.** A confirmation lists every target. If it would be too long to review, the call is blocked and the agent is asked to split it into smaller calls.
 - **Fails closed.** If your MCP client can't show confirmation prompts, these tools refuse to run. Claude Code and Codex support them. If yours doesn't, or its prompts don't work, start the server with `--write-confirmation client`. The server then relies on your client's own per-tool approval prompt, which shows only the tool arguments, not the server's preview. Don't combine that with auto-approving the tools.
-- **Dry run.** Every write tool takes `dry_run: true`, which returns the planned request and the current state without changing anything.
+- **Dry run and plan ID.** Every write tool takes `dry_run: true`, which returns the planned request, the current state and a `plan_id` without changing anything. Passing that `plan_id` back as `expected_plan_id` makes the real call refuse to run if anything in the plan changed: the target state, the request or the tenant. ZTB has no revisions or ETags, so this is a read-compare-write check with a short race window. It adds to your confirmation; it never replaces it.
+- **Blocked, not guessed.** A plan with blockers (a failed or incomplete check, a different tenant than the plan was built for, a forbidden endpoint) or one that is already satisfied (`no_change`) sends nothing. Unknown tool arguments are rejected, so a misspelt field can't silently drop part of a change.
 - **Checked targets.** IDs are looked up first: an unknown ID stops the call before anything is sent. Each call accepts at most 100 IDs, and endpoints that act on "all" items are never used.
-- **No blind retries.** A POST or PATCH that may have reached ZTB is never sent twice automatically.
-- **Audit log.** Each write logs one line to stderr: tool, method, path, target IDs and outcome, never the request body.
+- **No blind retries.** A request that may have reached ZTB is never sent twice automatically unless repeating it is harmless (ignoring an already ignored alarm). If the response is lost, the tool reads the target back instead: it reports the change as `verified`, as not applied, or as unknown, with an `operation_id` and the read tool to check with.
+- **Audit log.** Each write call logs one JSON line to stderr, whatever `--log-level` is set to: time, operation ID, tenant reference, tool, method, path, target IDs, plan ID and phase. It never contains the request body.
+
+Every result keeps its `status` (`applied`, `dry_run` or `cancelled`) and adds a `phase` that says what happened: `preview`, `blocked`, `no_change`, `cancelled`, `accepted`, `verified` (a fresh read shows the change) or `partial`. It also carries `plan_id`, `operation_id`, `tenant_ref`, `targets`, and where available `warnings`, `diff`, `results` and `verify_with`. ZTB applies configuration changes immediately (there is no staging or commit), so `mode` is `immediate`.
+
+Group names reserved for later write tools: `configuration`, `groups`, `policies`, `routing`, `upgrades`, `recovery` and `diagnostics`. A group becomes usable only when it has tools.
 
 With a client, add the flag to the server command, for example:
 ```sh
@@ -272,7 +281,9 @@ src/ztb_mcp/
   shaping.py    redaction, field trimming and the common list format
   tools/        one module per area (sites, gateways, routing, telemetry, alarms,
                 devices, policies, recommendations); _common.py has shared helpers
-  tools/write/  opt-in write tools; _guard.py: gating, confirmation, dry run, audit
+  denylist.py   requests no write tool may ever send (mass, settings, machine-to-machine)
+  tools/write/  opt-in write tools; _guard.py: gating, confirmation, plan IDs, blockers,
+                dry run, read-back, audit; _merge.py: read-modify-write updates
 tests/          respx-mocked tests per tool area, plus test_live.py
 scripts/        check_auth.py (live login check), find_endpoint.py (search the API spec),
                 tool_protocol.py (live input/output protocol of every tool)
