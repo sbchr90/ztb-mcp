@@ -79,7 +79,21 @@ async def test_get_site_by_name_merges_settings_and_overview(api, call):
         "id": SITE_ID,
         "name": "branch 1",
         "clusters": [{"cluster_id": 7}],
+        "availability": {"overview": "ok"},
     }
+
+
+async def test_get_site_survives_a_failing_overview(api, call):
+    from tests.conftest import SITE_ID
+
+    api.get(f"/api/v2/Site/siteByID/{SITE_ID}").respond(json={"result": {"id": SITE_ID, "name": "branch-1"}})
+    api.get(f"/api/v2/Site/siteByID/{SITE_ID}/overview").respond(500, json={"message": "boom"})
+    result = await call("ztb_get_site", {"site_id": SITE_ID})
+    assert not result.is_error
+    out = result.structured_content
+    assert out["name"] == "branch-1"
+    assert out["availability"] == {"overview": "unavailable"}
+    assert "boom" in out["errors"]["overview"]
 
 
 async def test_get_site_rejects_path_traversal(call):

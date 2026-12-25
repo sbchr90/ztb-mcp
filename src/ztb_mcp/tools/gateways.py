@@ -17,7 +17,7 @@ from ._common import (
     OptSiteId,
     Page,
     api_get,
-    cluster_sites,
+    cluster_index,
     gather,
     require_one,
     seg,
@@ -84,6 +84,29 @@ def _site_of(sites: dict[int, dict[str, Any]], gateway: dict[str, Any]) -> dict[
     return {"site_id": site.get("site_id"), "site_name": site.get("site_name")}
 
 
+async def _cluster_by_id(ctx: Context, cluster_id: int) -> tuple[dict[str, Any], str, str]:
+    """(site, cluster_name, site_name) of a cluster ID, via the site index and the site overview.
+
+    There is no cluster-by-ID endpoint: the site list maps the cluster to its site, the site
+    overview gives the cluster's name, and clusterByName then returns its configuration.
+    """
+    index = await cluster_index(ctx)
+    if cluster_id in index.conflicts:
+        raise ToolError(f"Cluster {cluster_id} is listed under more than one site; use ztb_get_site.")
+    site = index.sites.get(cluster_id)
+    if site is None:
+        detail = "" if index.complete else f" (the site index is incomplete: {index.reason})"
+        raise ToolError(f"Cluster {cluster_id} not found{detail}. Use ztb_list_sites or ztb_list_gateways.")
+    overview = await api_get(
+        ctx, f"/api/v2/Site/siteByID/{seg(site['site_id'])}/overview", hint="Use ztb_list_sites"
+    )
+    clusters = ((overview or {}).get("result") or {}).get("clusters") or []
+    names = [c.get("cluster_name") for c in clusters if c.get("cluster_id") == cluster_id]
+    if len(names) != 1 or not names[0] or not site.get("site_name"):
+        raise ToolError(f"Cluster {cluster_id} is not in its site's overview; use ztb_get_site.")
+    return site, names[0], site["site_name"]
+
+
 def register(mcp: MCPServer) -> None:
     @mcp.tool(annotations=READ_ONLY)
     async def ztb_list_gateways(
@@ -100,7 +123,7 @@ def register(mcp: MCPServer) -> None:
         health_color is green/yellow/red. vrrp_state shows which gateway of an HA pair is master.
         """
         limit = clamp_limit(limit)
-        body, sites = await gather(
+        body, index = await gather(
             api_get(
                 ctx,
                 "/api/v2/Gateway/",
@@ -112,12 +135,16 @@ def register(mcp: MCPServer) -> None:
                     "limit": limit,
                 },
             ),
-            cluster_sites(ctx),
+            cluster_index(ctx),
         )
         rows, count = extract_rows(body)
         # Gateways only carry a cluster_id; add the site they belong to.
-        rows = [{**row, **_site_of(sites, row)} for row in rows]
-        return list_result(body, fields=GATEWAY_LIST_FIELDS, page=page, limit=limit, rows=rows, count=count)
+        rows = [{**row, **_site_of(index.sites, row)} for row in rows]
+        result = list_result(body, fields=GATEWAY_LIST_FIELDS, page=page, limit=limit, rows=rows, count=count)
+        warnings = index.warnings()
+        if warnings:
+            result["warnings"] = warnings
+        return result
 
     @mcp.tool(annotations=READ_ONLY)
     async def ztb_get_gateway(
@@ -189,13 +216,30 @@ def register(mcp: MCPServer) -> None:
     @mcp.tool(annotations=READ_ONLY)
     async def ztb_get_cluster(
         ctx: Context,
+        cluster_id: Annotated[
+            int | None,
+            Field(ge=1, description="Cluster ID (integer), from ztb_list_sites or ztb_list_gateways"),
+        ] = None,
         cluster_name: Annotated[
-            str, Field(description="Cluster name, from ztb_get_site (clusters[].cluster_name)")
-        ],
-        site_name: Annotated[str, Field(description="Name of the site the cluster belongs to")],
+            str | None,
+            Field(description="Cluster name, from ztb_get_site (clusters[].cluster_name); needs site_name"),
+        ] = None,
+        site_name: Annotated[
+            str | None, Field(description="Name of the site the cluster belongs to (with cluster_name)")
+        ] = None,
     ) -> dict[str, Any]:
         """Get a cluster's configuration: DHCP, DNS, NTP, NAT, WAN monitoring, ZIA tunnel type,
-        route sharing over VPN, and allowed WAN access (SSH/SNMP/ICMP)."""
+        route sharing over VPN, and allowed WAN access (SSH/SNMP/ICMP).
+
+        Give either cluster_id, or cluster_name together with site_name. A lookup by ID checks that
+        the cluster belongs to exactly one site and returns that site's site_id and site_name."""
+        if cluster_id is not None and (cluster_name or site_name):
+            raise ToolError("Give either cluster_id, or cluster_name and site_name, not both")
+        expected_site: dict[str, Any] | None = None
+        if cluster_id is not None:
+            expected_site, cluster_name, site_name = await _cluster_by_id(ctx, cluster_id)
+        elif not (cluster_name and site_name):
+            raise ToolError("Give either cluster_id, or both cluster_name and site_name")
         body = await api_get(
             ctx,
             "/api/v2/cluster/clusterByName/get",
@@ -208,7 +252,16 @@ def register(mcp: MCPServer) -> None:
                 f"Cluster {cluster_name!r} not found at site {site_name!r}. "
                 "Use ztb_get_site to list the site's clusters."
             )
-        return clean(result)
+        if expected_site is None:
+            return clean(result)
+        if result.get("cluster_id") != cluster_id:
+            raise ToolError(
+                f"Cluster {cluster_id} could not be verified: the lookup by name returned a different "
+                "cluster. Cluster names may not be unique; use ztb_get_site."
+            )
+        out = clean(result)
+        out.update({"site_id": expected_site["site_id"], "site_name": expected_site["site_name"]})
+        return out
 
     @mcp.tool(annotations=READ_ONLY)
     async def ztb_list_appliances(

@@ -1,5 +1,5 @@
 """Opt-in write tools. Nothing here is registered unless the operator names it in
-`--enable-write-tools` (group names or tool names). Every write goes through `_guard.apply()`."""
+`--enable-write-tools` (group names or tool names). Every write goes through `_guard.execute()`."""
 
 from __future__ import annotations
 
@@ -8,8 +8,20 @@ from mcp.server.mcpserver import MCPServer
 from . import triage
 from ._guard import Confirmation, WriteOptions
 
+# The write groups this server is designed around. A group only becomes a valid
+# --enable-write-tools value once a module implements it (its TOOLS tuple is not empty).
+KNOWN_GROUPS = (
+    "triage",
+    "configuration",
+    "groups",
+    "policies",
+    "routing",
+    "upgrades",
+    "recovery",
+    "diagnostics",
+)
 MODULES = [triage]
-GROUPS: dict[str, tuple[str, ...]] = {m.GROUP: m.TOOLS for m in MODULES}
+GROUPS: dict[str, tuple[str, ...]] = {m.GROUP: m.TOOLS for m in MODULES if m.TOOLS}
 ALL_TOOLS: frozenset[str] = frozenset(t for tools in GROUPS.values() for t in tools)
 
 
@@ -27,6 +39,10 @@ def resolve(spec: str | None) -> frozenset[str]:
             names.update(GROUPS[name])
         elif name in ALL_TOOLS:
             names.add(name)
+        elif name in KNOWN_GROUPS:
+            raise ValueError(
+                f"write tool group {name!r} has no tools yet (available: {', '.join(sorted(GROUPS))})"
+            )
         else:
             known = ", ".join(sorted(GROUPS))
             raise ValueError(f"unknown write tool or group {name!r} (groups: {known})")

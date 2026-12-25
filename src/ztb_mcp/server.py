@@ -7,6 +7,7 @@ import logging
 import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import TextIO
 
 import httpx
 from mcp.server.mcpserver import MCPServer
@@ -32,8 +33,10 @@ READ_ONLY_NOTE = "\nAll tools are read-only: this server cannot change anything 
 WRITE_NOTE = """
 Some write tools are enabled (their annotations say read_only_hint=false). Use one only when the
 user asked for that change. Call it with dry_run=true first and tell the user what will change.
-Impactful changes show the user a confirmation prompt; if a result has status "cancelled", the
-user declined: do not retry unless they ask again."""
+Impactful changes show the user a confirmation prompt; if a result has status "cancelled", read
+its phase: "cancelled" means the user declined (do not retry unless they ask again), "blocked"
+lists blockers to resolve first, "no_change" means nothing needed to change. Pass a dry run's
+plan_id as expected_plan_id to make sure the change applied is the one that was reviewed."""
 
 
 def build_server(
@@ -59,6 +62,16 @@ def build_server(
     register_all(mcp)
     register_write(mcp, write_tools, write_confirmation)
     return mcp
+
+
+def configure_audit_logging(stream: TextIO | None = None) -> None:
+    """Send write audit events (one JSON line each) to stderr whatever --log-level says."""
+    audit = logging.getLogger("ztb_mcp.audit")
+    handler = logging.StreamHandler(stream or sys.stderr)
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    audit.handlers = [handler]
+    audit.setLevel(logging.INFO)
+    audit.propagate = False  # not filtered (or duplicated) by the root logger's level and handlers
 
 
 def main() -> None:
@@ -91,7 +104,10 @@ def main() -> None:
         parser.error(str(exc))
 
     # stdout carries the MCP protocol on stdio, so all logging goes to stderr.
-    logging.basicConfig(level=args.log_level, stream=sys.stderr, format="%(levelname)s %(name)s: %(message)s")
+    logging.basicConfig(
+        level=args.log_level, stream=sys.stderr, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+    )
+    configure_audit_logging()
 
     try:
         settings = Settings()

@@ -1,0 +1,511 @@
+"""Guard v2: plan identity, blockers, no-change, drift, tenant binding, lost responses, steps.
+
+The rule for every test here: anything short of a confirmed, unblocked plan sends zero writes.
+"""
+
+import dataclasses
+import json
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from mcp import Client
+from mcp.server.elicitation import AcceptedElicitation
+from mcp.types import ElicitResult
+
+from tests.conftest import make_jwt
+from ztb_mcp.client import ZTBClient
+from ztb_mcp.denylist import forbidden
+from ztb_mcp.server import build_server
+from ztb_mcp.tools._common import AppContext
+from ztb_mcp.tools.write import _guard, resolve
+from ztb_mcp.tools.write._guard import (
+    _NOT_ASKED,
+    Approval,
+    Check,
+    Plan,
+    Step,
+    Verification,
+    WriteOptions,
+    execute,
+    freshness_check,
+    scope_checks,
+    strip_volatile,
+)
+
+ALARM = {"alarm_id": 7, "severity": "critical", "service": "Network", "site_name": "branch-1", "count": 3}
+
+
+def alarms(*rows):
+    return {"result": {"alarms": list(rows), "totalAlarmsCount": len(rows)}}
+
+
+def confirm_all():
+    async def callback(_context, params):
+        callback.messages.append(params.message)
+        return ElicitResult(action="accept", content={"confirm": True})
+
+    callback.messages = []
+    return callback
+
+
+async def call(settings, transport, name, args, *, elicitation=None, mode="auto"):
+    server = build_server(settings, http_transport=transport, write_tools=resolve("triage"))
+    async with Client(server, elicitation_callback=elicitation, mode=mode) as client:
+        return await client.call_tool(name, args)
+
+
+# ---- plan identity ------------------------------------------------------------------------------
+
+
+async def test_dry_run_returns_plan_id_and_identity_fields(settings, api, transport):
+    api.get("/api/v2/alarm").respond(json=alarms(ALARM))
+    write = api.delete("/api/v2/alarm/bulkIgnore").respond(json={})
+    out = (
+        await call(settings, transport, "ztb_ignore_alarms", {"alarm_ids": [7], "dry_run": True})
+    ).structured_content
+    assert out["status"] == "dry_run" and out["phase"] == "preview"
+    assert out["plan_id"].startswith("p_") and len(out["plan_id"]) == 26
+    assert out["tenant_ref"].startswith("t_") and out["operation_id"].startswith("op_")
+    assert out["targets"] == [7] and out["mode"] == "immediate"
+    assert out["verify_with"]["tool"] == "ztb_list_alarms"
+    assert not write.called
+
+
+async def test_plan_id_ignores_volatile_values_but_not_real_changes(settings, api, transport):
+    route = api.get("/api/v2/alarm")
+    ids = []
+    for alarm in (ALARM, {**ALARM, "count": 99}, {**ALARM, "severity": "warning"}):
+        route.respond(json=alarms(alarm))
+        out = await call(settings, transport, "ztb_ignore_alarms", {"alarm_ids": [7], "dry_run": True})
+        ids.append(out.structured_content["plan_id"])
+    assert ids[0] == ids[1]  # an occurrence counter is not drift
+    assert ids[0] != ids[2]  # a changed severity is
+
+
+def test_strip_volatile():
+    assert strip_volatile([{"id": 1, "count": 2, "last_seen": "x", "rx_bytes": 5, "name": "a"}]) == [
+        {"id": 1, "name": "a"}
+    ]
+
+
+# ---- expected_plan_id ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("mode", ["auto", "legacy"])
+async def test_expected_plan_id_matching_applies(settings, api, transport, mode):
+    api.get("/api/v2/alarm").respond(json=alarms(ALARM))
+    write = api.delete("/api/v2/alarm/bulkIgnore").respond(json={})
+    plan_id = (
+        await call(settings, transport, "ztb_ignore_alarms", {"alarm_ids": [7], "dry_run": True})
+    ).structured_content["plan_id"]
+    prompt = confirm_all()
+    out = await call(
+        settings,
+        transport,
+        "ztb_ignore_alarms",
+        {"alarm_ids": [7], "expected_plan_id": plan_id},
+        elicitation=prompt,
+        mode=mode,
+    )
+    assert out.structured_content["status"] == "applied"
+    assert out.structured_content["plan_id"] == plan_id
+    assert plan_id in prompt.messages[0]  # the user confirms this exact plan
+    assert write.call_count == 1
+
+
+@pytest.mark.parametrize("mode", ["auto", "legacy"])
+async def test_stale_expected_plan_id_blocks_without_asking(settings, api, transport, mode):
+    route = api.get("/api/v2/alarm").respond(json=alarms(ALARM))
+    write = api.delete("/api/v2/alarm/bulkIgnore").respond(json={})
+    plan_id = (
+        await call(settings, transport, "ztb_ignore_alarms", {"alarm_ids": [7], "dry_run": True})
+    ).structured_content["plan_id"]
+    route.respond(json=alarms({**ALARM, "severity": "warning"}))  # someone changed it meanwhile
+    prompt = confirm_all()
+    out = (
+        await call(
+            settings,
+            transport,
+            "ztb_ignore_alarms",
+            {"alarm_ids": [7], "expected_plan_id": plan_id},
+            elicitation=prompt,
+            mode=mode,
+        )
+    ).structured_content
+    assert out["status"] == "cancelled" and out["phase"] == "blocked"
+    assert any(plan_id in b for b in out["blockers"])
+    assert not prompt.messages
+    assert not write.called
+
+
+async def test_expected_plan_id_is_validated(settings, api, transport):
+    write = api.patch("/api/v2/alarm/bulkAcknowledge").respond(json={})
+    result = await call(
+        settings, transport, "ztb_acknowledge_alarms", {"alarm_ids": [7], "expected_plan_id": "nope"}
+    )
+    assert result.is_error and not write.called
+
+
+# ---- drift after confirmation, tenant binding, unknown arguments --------------------------------
+
+
+@pytest.mark.parametrize(("mode", "reads_before_change"), [("legacy", 1), ("auto", 2)])
+async def test_state_change_while_confirming_blocks(settings, api, transport, mode, reads_before_change):
+    seen = []
+
+    def lookup(request):
+        seen.append(1)
+        alarm = ALARM if len(seen) <= reads_before_change else {**ALARM, "severity": "warning"}
+        return httpx.Response(200, json=alarms(alarm))
+
+    api.get("/api/v2/alarm").mock(side_effect=lookup)
+    write = api.delete("/api/v2/alarm/bulkIgnore").respond(json={})
+    prompt = confirm_all()
+    out = (
+        await call(
+            settings, transport, "ztb_ignore_alarms", {"alarm_ids": [7]}, elicitation=prompt, mode=mode
+        )
+    ).structured_content
+    assert len(prompt.messages) == 1  # the user said yes ...
+    assert out["phase"] == "blocked" and "while the user was confirming" in out["blockers"][0]
+    assert not write.called  # ... but the re-read after the yes saw a different state
+
+
+async def test_tenant_mismatch_blocks_the_write(settings, api, transport):
+    logins = []
+
+    def login(request):
+        logins.append(1)
+        customer = "1001" if len(logins) <= 2 else "2002"  # the key now belongs to another tenant
+        token = make_jwt(exp_in=10, claims={"customer_id": customer})  # expiring: every call logs in
+        return httpx.Response(200, json={"result": {"delegate_token": token, "customer_name": "Acme"}})
+
+    api["login"].mock(side_effect=login)
+    api.get("/api/v2/alarm").respond(json=alarms(ALARM))
+    write = api.patch("/api/v2/alarm/bulkAcknowledge").respond(json={})
+    out = (await call(settings, transport, "ztb_acknowledge_alarms", {"alarm_ids": [7]})).structured_content
+    assert out["phase"] == "blocked"
+    assert any("different tenant" in b for b in out["blockers"])
+    assert not write.called
+
+
+@pytest.mark.parametrize("extra", [{"dryrun": True}, {"confirm": True}, {"alarm_id": 7}])
+async def test_unknown_arguments_are_rejected(settings, api, transport, extra):
+    api.get("/api/v2/alarm").respond(json=alarms(ALARM))
+    write = api.patch("/api/v2/alarm/bulkAcknowledge").respond(json={})
+    result = await call(settings, transport, "ztb_acknowledge_alarms", {"alarm_ids": [7], **extra})
+    assert result.is_error and "Unknown argument" in result.content[0].text
+    assert not write.called
+
+
+# ---- oversized confirmations --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+async def test_oversized_confirmation_blocks_instead_of_truncating(
+    settings, api, transport, monkeypatch, dry_run
+):
+    monkeypatch.setattr(_guard, "MAX_PROMPT_CHARS", 200)
+    api.get("/api/v2/alarm").respond(json=alarms(ALARM))
+    write = api.delete("/api/v2/alarm/bulkIgnore").respond(json={})
+    prompt = confirm_all()
+    out = (
+        await call(
+            settings,
+            transport,
+            "ztb_ignore_alarms",
+            {"alarm_ids": [7], "dry_run": dry_run},
+            elicitation=prompt,
+        )
+    ).structured_content
+    assert out["phase"] == "blocked" and out["status"] == ("dry_run" if dry_run else "cancelled")
+    assert any("smaller calls" in b for b in out["blockers"])
+    assert not prompt.messages and not write.called
+
+
+async def test_a_full_batch_of_100_alarms_fits_one_confirmation(settings, api, transport):
+    rows = [{**ALARM, "alarm_id": i, "description": "x" * 500} for i in range(1, 101)]
+    api.get("/api/v2/alarm").respond(json=alarms(*rows))
+    write = api.delete("/api/v2/alarm/bulkIgnore").respond(json={})
+    prompt = confirm_all()
+    out = await call(
+        settings, transport, "ztb_ignore_alarms", {"alarm_ids": list(range(1, 101))}, elicitation=prompt
+    )
+    assert out.structured_content["status"] == "applied"
+    (message,) = prompt.messages
+    assert all(f'"alarm_id": {i},' in message for i in range(1, 101))  # every target is shown
+    assert "truncated" not in message
+    assert write.call_count == 1
+
+
+# ---- lost responses: read back, never resend ------------------------------------------------------
+
+
+@pytest.mark.parametrize("mode", ["auto", "legacy"])
+async def test_lost_response_is_read_back_and_not_resent(settings, api, transport, mode):
+    active = api.get("/api/v2/alarm", params={"tab": "active"}).mock(
+        side_effect=[httpx.Response(200, json=alarms(ALARM)), httpx.Response(200, json=alarms())]
+    )
+    api.get("/api/v2/alarm", params={"tab": "acknowledged"}).respond(json=alarms(ALARM))
+    write = api.patch("/api/v2/alarm/bulkAcknowledge").mock(side_effect=httpx.ReadTimeout("lost"))
+    out = (
+        await call(settings, transport, "ztb_acknowledge_alarms", {"alarm_ids": [7]}, mode=mode)
+    ).structured_content
+    assert write.call_count == 1  # never sent twice
+    assert active.call_count == 2  # plan + read-back
+    assert out["status"] == "applied" and out["phase"] == "verified"
+    assert out["results"] == [{"id": 7, "phase": "verified", "state": "acknowledged"}]
+
+
+async def test_lost_response_with_unchanged_state_is_reported_as_not_applied(settings, api, transport):
+    api.get("/api/v2/alarm", params={"tab": "active"}).respond(json=alarms(ALARM))
+    api.get("/api/v2/alarm", params={"tab": "acknowledged"}).respond(json=alarms())
+    write = api.patch("/api/v2/alarm/bulkAcknowledge").respond(504)
+    result = await call(settings, transport, "ztb_acknowledge_alarms", {"alarm_ids": [7]})
+    assert result.is_error
+    text = result.content[0].text
+    assert "not applied" in text and "phase failed" in text and "op_" in text
+    assert write.call_count == 1
+
+
+async def test_lost_response_without_read_back_is_unknown(settings, api, transport):
+    api.get("/api/v2/compromised-device/get/Active").respond(json={"result": {"rows": [{"id": "abc123"}]}})
+    write = api.patch("/api/v2/compromised-device/bulkAcknowledge").mock(
+        side_effect=httpx.ReadTimeout("lost")
+    )
+    result = await call(settings, transport, "ztb_acknowledge_compromised_devices", {"ids": ["abc123"]})
+    assert result.is_error
+    text = result.content[0].text
+    assert "phase unknown" in text and "ztb_list_compromised_devices" in text and "not resent" in text
+    assert write.call_count == 1
+
+
+# ---- execute() directly, with plans no tool builds yet -------------------------------------------
+
+
+def fake_ctx(client, arguments=None):
+    request = SimpleNamespace(
+        lifespan_context=AppContext(client=client), params={"arguments": arguments or {}}
+    )
+    return SimpleNamespace(request_context=request)
+
+
+OPTIONS = WriteOptions(enabled=frozenset())
+NO_PROMPT = Approval(AcceptedElicitation.model_construct(data=_NOT_ASKED))
+
+
+async def tenant(client):
+    await client.login()
+    return client.tenant_ref
+
+
+def put_plan(client_tenant, **extra):
+    base = {
+        "tool": "ztb_test_update",
+        "action": "update thing 1",
+        "method": "PUT",
+        "path": "/api/v2/thing/1",
+        "current": {"id": 1, "name": "old"},
+        "body": {"name": "new"},
+        "targets": [1],
+        "confirm": False,
+        "tenant_ref": client_tenant,
+    }
+    return Plan(**(base | extra))
+
+
+async def test_put_with_lost_response_reads_back_once_and_never_resends(settings, api):
+    write = api.put("/api/v2/thing/1").mock(side_effect=httpx.ReadTimeout("lost"))
+    read = api.get("/api/v2/thing/1").respond(json={"result": {"id": 1, "name": "new"}})
+
+    async def verify(ctx, plan):
+        body = await ctx.request_context.lifespan_context.client.get("/api/v2/thing/1")
+        name = body["result"]["name"]
+        return Verification("verified" if name == "new" else "failed", {"name": name})
+
+    async with ZTBClient(settings) as client:
+        plan = put_plan(await tenant(client), verify=verify)  # safe_to_repeat defaults to False
+        out = await execute(fake_ctx(client), OPTIONS, plan, NO_PROMPT, False)
+    assert write.call_count == 1 and read.call_count == 1
+    assert out["status"] == "applied" and out["phase"] == "verified"
+    assert out["evidence"] == {"name": "new"}
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"no_change": True},
+        {"blockers": ("the group is still referenced by 2 policies",)},
+        {"checks": (Check("gateway telemetry fresh", False, True, "stale"),)},
+        {"tenant_ref": None},
+        {"path": "/api/v3/settings"},
+        {"method": "DELETE", "path": "/api/v2/groups"},
+        {"steps": (Step("DELETE", "/api/v2/group-policy-rules"),)},
+    ],
+)
+@pytest.mark.parametrize("dry_run", [True, False])
+async def test_blocked_and_no_change_plans_send_nothing(settings, api, extra, dry_run):
+    writes = api.route(method__in=["POST", "PUT", "PATCH", "DELETE"], path__regex=r"^/api/v[23]/(?!api-key)")
+    writes.respond(json={})
+    async with ZTBClient(settings) as client:
+        plan = dataclasses.replace(put_plan(await tenant(client)), **extra)
+        out = await execute(fake_ctx(client), OPTIONS, plan, NO_PROMPT, dry_run)
+    assert out["phase"] == ("no_change" if "no_change" in extra else "blocked")
+    assert out["status"] == ("dry_run" if dry_run else "cancelled")
+    assert not writes.called
+
+
+async def test_unconfirmed_plan_sends_nothing(settings, api):
+    write = api.put("/api/v2/thing/1").respond(json={})
+    async with ZTBClient(settings) as client:
+        plan = put_plan(await tenant(client), confirm=True)  # needs a "yes" that never came
+        out = await execute(fake_ctx(client), OPTIONS, plan, NO_PROMPT, False)
+    assert out["status"] == "cancelled" and out["phase"] == "cancelled"
+    assert not write.called
+
+
+async def test_steps_stop_at_the_first_failure_and_report_created_ids(settings, api):
+    first = api.post("/api/v2/things").respond(json={"result": {"id": 41}})
+    second = api.post("/api/v2/things/41/rules").respond(400, json={"message": "bad rule"})
+    third = api.post("/api/v2/things/41/enable").respond(json={})
+    async with ZTBClient(settings) as client:
+        plan = put_plan(
+            await tenant(client),
+            method="POST",
+            path="/api/v2/things",
+            steps=(
+                Step(
+                    "POST",
+                    "/api/v2/things",
+                    {"name": "x"},
+                    label="create",
+                    created_id=lambda r: r["result"]["id"],
+                ),
+                Step("POST", "/api/v2/things/41/rules", {"rule": 1}, label="add rule"),
+                Step("POST", "/api/v2/things/41/enable", label="enable"),
+            ),
+            recovery=("delete thing 41",),
+        )
+        out = await execute(fake_ctx(client), OPTIONS, plan, NO_PROMPT, False)
+    assert out["status"] == "applied" and out["phase"] == "partial"
+    assert out["created_ids"] == [41]
+    assert [r["phase"] for r in out["results"]] == ["accepted", "failed"]
+    assert out["recovery"] == ["delete thing 41"]
+    assert first.call_count == 1 and second.call_count == 1 and not third.called
+
+
+async def test_safe_to_repeat_plan_retries_a_502(settings, api, monkeypatch):
+    async def no_sleep(_s):
+        return None
+
+    monkeypatch.setattr("ztb_mcp.client.asyncio.sleep", no_sleep)
+    write = api.put("/api/v2/thing/1").mock(side_effect=[httpx.Response(502), httpx.Response(200, json={})])
+    async with ZTBClient(settings) as client:
+        plan = put_plan(await tenant(client), safe_to_repeat=True)
+        out = await execute(fake_ctx(client), OPTIONS, plan, NO_PROMPT, False)
+    assert out["phase"] == "accepted" and write.call_count == 2
+
+
+async def test_update_results_show_the_diff_not_the_body(settings, api):
+    write = api.put("/api/v2/thing/1").respond(json={"result": {"password": "stored-secret"}})
+    async with ZTBClient(settings) as client:
+        plan = put_plan(
+            await tenant(client),
+            body={"name": "new", "password": "stored-secret"},
+            diff=({"field": "name", "before": "old", "after": "new"},),
+            show_body=False,
+        )
+        out = await execute(fake_ctx(client), OPTIONS, plan, NO_PROMPT, False)
+    assert json.loads(write.calls[0].request.content)["password"] == "stored-secret"  # sent back unchanged
+    assert "body" not in out["request"]
+    assert out["diff"] == [{"field": "name", "before": "old", "after": "new"}]
+    assert "stored-secret" not in json.dumps(out)
+
+
+# ---- checks -------------------------------------------------------------------------------------
+
+
+def test_freshness_check():
+    assert freshness_check("poll", "2000-01-01T00:00:00Z", 900).passed is False
+    assert freshness_check("poll", None, 900).passed is False
+    assert freshness_check("poll", _guard.now_iso(), 900).passed is True
+
+
+async def test_scope_checks(settings, api):
+    site = "11111111-1111-1111-1111-111111111111"
+    api.get("/api/v2/Site/").respond(
+        json={
+            "result": {
+                "count": 1,
+                "rows": [{"id": site, "name": "branch-1", "clusters": [{"cluster_id": 7}]}],
+            }
+        }
+    )
+    async with ZTBClient(settings) as client:
+        ctx = fake_ctx(client)
+        assert all(c.passed for c in await scope_checks(ctx, site_id=site, cluster_id=7))
+        assert not all(c.passed for c in await scope_checks(ctx, site_id=site, cluster_id=8))
+        other = "22222222-2222-2222-2222-222222222222"
+        assert not all(c.passed for c in await scope_checks(ctx, site_id=other, cluster_id=7))
+        assert not all(c.passed for c in await scope_checks(ctx, site_id=other))
+
+
+# ---- denylist -------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("DELETE", "/api/v2/groups"),
+        ("DELETE", "/api/v2/group-policy-rules"),
+        ("DELETE", "/api/v3/access/group-policy-rules"),
+        ("DELETE", "/api/v2/group-policies"),
+        ("DELETE", "/api/v2/group-policies/bulk"),
+        ("DELETE", "/api/v3/Staticroute/config/7"),
+        ("POST", "/api/v2/group-policies/removeunusedgroups"),
+        ("POST", "/api/v2/group-policies/import"),
+        ("POST", "/api/v2/group-policies/site-1/clearhitcount"),
+        ("PUT", "/api/v3/settings"),
+        ("PUT", "/api/v2/cluster/7/secure-dns"),
+        ("PUT", "/api/v2/group-membership"),
+        ("GET", "/api/v2/ClusterGateway/get"),
+        ("GET", "/api/v3/pub/tenants"),
+        ("POST", "/api/v3/Bgp/bgpstatusall"),
+        ("POST", "/api/v3/vrrp/vrrpstatus"),
+        ("PUT", "/api/v2/Gateway/updateVrrpState/1"),
+        ("POST", "/api/v2/cluster/ipsec-status"),
+        ("POST", "/api/v2/cluster/execute-cmd"),
+        ("POST", "/api/v2/troubleshoot/publish"),
+        ("POST", "/api/v2/cluster/bulk-update-tenants-releases"),
+        ("POST", "/api/v3/settings/gwimages/8.1/files"),
+        ("PATCH", "/api/v2/alarm/bulkAcknowledgeAll"),
+        ("POST", "/api/v3/api-key-auth/list"),
+    ],
+)
+def test_denylisted_requests(method, path):
+    assert forbidden(method, path)
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        ("DELETE", "/api/v2/groups/5"),
+        ("PUT", "/api/v2/group-policy-rules/5"),
+        ("DELETE", "/api/v2/alarm/bulkIgnore"),
+        ("PATCH", "/api/v2/alarm/bulkAcknowledge"),
+        ("POST", "/api/v2/group-policies/resequence"),
+        ("PUT", "/api/v2/cluster/ntp-servers/7"),
+    ],
+)
+def test_allowed_requests(method, path):
+    assert forbidden(method, path) is None
+
+
+async def test_disabled_write_tools_cannot_be_called(settings, api, transport):
+    api.get("/api/v2/alarm").respond(json=alarms(ALARM))
+    write = api.delete("/api/v2/alarm/bulkIgnore").respond(json={})
+    server = build_server(settings, http_transport=transport, write_tools=resolve("ztb_acknowledge_alarms"))
+    async with Client(server, elicitation_callback=confirm_all()) as client:
+        result = await client.call_tool("ztb_ignore_alarms", {"alarm_ids": [7]})
+    assert result.is_error and not write.called

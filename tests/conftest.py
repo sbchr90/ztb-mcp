@@ -11,11 +11,11 @@ from ztb_mcp.config import Settings
 BASE = "https://ztb.test"
 
 
-def make_jwt(exp_in: float = 3600) -> str:
+def make_jwt(exp_in: float = 3600, claims: dict | None = None) -> str:
     def b64(obj: dict) -> str:
         return base64.urlsafe_b64encode(json.dumps(obj).encode()).decode().rstrip("=")
 
-    return f"{b64({'alg': 'none'})}.{b64({'exp': time.time() + exp_in})}.sig"
+    return f"{b64({'alg': 'none'})}.{b64({'exp': time.time() + exp_in, **(claims or {})})}.sig"
 
 
 @pytest.fixture
