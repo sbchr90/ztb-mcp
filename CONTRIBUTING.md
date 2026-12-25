@@ -64,7 +64,7 @@ For an MCP server, the "public API" is what agents and users depend on: tool nam
 
 Every PR with a changelog entry is released when it merges. A version bump never gets its own PR. Once the PR is reviewed and CI is green, add one last commit to it:
 
-1. **README:** check that it still matches the change, including the tool tables, tool counts, flags, the Status line and the Roadmap.
+1. **README:** check that it still matches the change, including the tool tables, tool counts, flags, the Status line and the Roadmap. Also check the repo's GitHub **About** description, which is a repo setting rather than a file (`gh repo edit --description`).
 2. **Version:** decide the new version from the `Unreleased` entries, using the table above. Set `version` in `pyproject.toml`, then run `uv lock` so `uv.lock` matches.
 3. **Changelog:** in `CHANGELOG.md`:
    - rename `## [Unreleased]` to `## [X.Y.Z] - YYYY-MM-DD`;

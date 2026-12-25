@@ -149,6 +149,7 @@ Other people contribute to this repo, so every change follows [CONTRIBUTING.md](
 - **Version.** It lives only in `pyproject.toml` (`ztb_mcp.__version__`, `--version` and MCP `serverInfo` read it via `importlib.metadata`). Never hard-code it elsewhere. `tests/test_version.py` checks that the version, the server and `CHANGELOG.md` agree.
 - **Every PR is released when it merges** (CONTRIBUTING.md, Releasing). Before the user merges a PR that has a changelog entry, add a last commit to it that:
   - checks and updates the README (tool tables and counts, flags, Status line, Roadmap);
+  - checks the GitHub About description (`gh repo view --json description`), which no file tracks, and fixes it with `gh repo edit --description` if it no longer matches;
   - sets the next SemVer version in `pyproject.toml` and runs `uv lock`;
   - moves the `Unreleased` entries under `## [X.Y.Z] - YYYY-MM-DD`, with a new empty `Unreleased` above it and updated compare links.
 
