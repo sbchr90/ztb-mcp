@@ -513,7 +513,7 @@ class WriteOptions:
             expected_plan_id: str | None,
         ) -> Elicit[Confirm] | str:
             options.reject_unknown_arguments(ctx, plan)
-            if dry_run or not plan.confirm or options.confirmation == "client":
+            if dry_run or not plan.confirm or options.confirmation == "client" or plan.no_change:
                 # client mode: the operator chose to rely on the MCP client's own per-call approval
                 return _NOT_ASKED
             if await blockers(ctx, options, plan, expected_plan_id):
@@ -530,6 +530,11 @@ class WriteOptions:
 
         hints = typing.get_type_hints(plan_fn, include_extras=True)
         plan_args = [n for n in inspect.signature(plan_fn).parameters if not _is_hidden(hints.get(n))]
+        if {"ctx", "plan", "answer"} & set(plan_args):
+            raise RuntimeError(
+                f"{plan_fn.__name__}: annotate its Context parameter, and don't name tool arguments "
+                "ctx, plan or answer"
+            )
 
         async def approve(ctx: Context, plan: Plan, answer: Any, **args: Any) -> Approval:
             if _said_yes(answer):

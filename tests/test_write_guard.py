@@ -6,11 +6,14 @@ The rule for every test here: anything short of a confirmed, unblocked plan send
 import dataclasses
 import json
 from types import SimpleNamespace
+from typing import Annotated
 
 import httpx
 import pytest
 from mcp import Client
 from mcp.server.elicitation import AcceptedElicitation
+from mcp.server.mcpserver import Context
+from mcp.server.mcpserver.resolve import Resolve
 from mcp.types import ElicitResult
 
 from tests.conftest import make_jwt
@@ -23,15 +26,20 @@ from ztb_mcp.tools.write._guard import (
     _NOT_ASKED,
     Approval,
     Check,
+    DryRun,
+    ExpectedPlanId,
     Plan,
     Step,
     Verification,
     WriteOptions,
+    WriteResult,
     execute,
     freshness_check,
     scope_checks,
     strip_volatile,
+    tenant_of,
 )
+from ztb_mcp.tools.write._merge import Patch, UpdateContract, merge_update
 
 ALARM = {"alarm_id": 7, "severity": "critical", "service": "Network", "site_name": "branch-1", "count": 3}
 
@@ -509,3 +517,141 @@ async def test_disabled_write_tools_cannot_be_called(settings, api, transport):
     async with Client(server, elicitation_callback=confirm_all()) as client:
         result = await client.call_tool("ztb_ignore_alarms", {"alarm_ids": [7]})
     assert result.is_error and not write.called
+
+
+# ---- an update tool built the way PR B's tools will be (registered only in these tests) ----------
+
+
+class ThingPatch(Patch):
+    name: str | None = None
+    enabled: bool | None = None
+
+
+THING_CONTRACT = UpdateContract(fields=("name", "enabled", "secret_ref"), secret=frozenset({"secret_ref"}))
+
+
+async def _thing_read_back(ctx, plan):
+    body = await ctx.request_context.lifespan_context.client.get("/api/v2/thing/1")
+    stored = body["result"]
+    done = all(stored.get(d["field"]) == d["after"] for d in plan.diff)
+    return Verification("verified" if done else "failed", {"read_back": "/api/v2/thing/1"})
+
+
+async def _plan_update_thing(ctx: Context, thing_id: int, changes: ThingPatch) -> Plan:
+    raw = (await ctx.request_context.lifespan_context.client.get(f"/api/v2/thing/{thing_id}"))["result"]
+    update = merge_update(raw, changes, THING_CONTRACT)
+    return Plan(
+        tool="ztb_update_thing",
+        action=f"update thing {thing_id}",
+        method="PUT",
+        path=f"/api/v2/thing/{thing_id}",
+        current=raw,
+        body=update.body,
+        targets=[thing_id],
+        tenant_ref=await tenant_of(ctx),
+        diff=update.diff,
+        blockers=update.blockers,
+        no_change=update.no_change,
+        show_body=False,
+        verify=_thing_read_back,
+    )
+
+
+def _register_thing(mcp, options):
+    tool, confirmation = options.tool, options.confirmation_for
+
+    @tool(mcp, ("ztb_update_thing",), destructive=False, idempotent=True)
+    async def ztb_update_thing(
+        ctx: Context,
+        thing_id: int,
+        changes: ThingPatch,
+        plan: Annotated[Plan, Resolve(_plan_update_thing)],
+        answer: confirmation(_plan_update_thing),
+        dry_run: DryRun = False,
+        expected_plan_id: ExpectedPlanId = None,
+    ) -> WriteResult:
+        """Test-only update tool."""
+        return await execute(ctx, options, plan, answer, dry_run, expected_plan_id)
+
+
+@pytest.fixture
+def thing(monkeypatch, settings, transport):
+    from ztb_mcp.tools import write
+
+    module = SimpleNamespace(GROUP="configuration", TOOLS=("ztb_update_thing",), register=_register_thing)
+    monkeypatch.setattr(write, "MODULES", [*write.MODULES, module])
+    monkeypatch.setattr(write, "ALL_TOOLS", write.ALL_TOOLS | {"ztb_update_thing"})
+
+    async def run(args, *, elicitation=None, mode="auto"):
+        server = build_server(settings, http_transport=transport, write_tools=frozenset({"ztb_update_thing"}))
+        async with Client(server, elicitation_callback=elicitation, mode=mode) as client:
+            return await client.call_tool("ztb_update_thing", args)
+
+    return run
+
+
+STORED = {"id": 1, "name": "old", "enabled": True, "secret_ref": "stored-secret", "updated_at": "x"}
+
+
+@pytest.mark.parametrize("mode", ["auto", "legacy"])
+async def test_update_tool_sends_only_the_change_and_shows_only_the_diff(api, thing, mode):
+    api.get("/api/v2/thing/1").respond(json={"result": STORED})
+    write = api.put("/api/v2/thing/1").respond(json={"result": {"ok": True}})
+    prompt = confirm_all()
+    result = await thing({"thing_id": 1, "changes": {"enabled": False}}, elicitation=prompt, mode=mode)
+    out = result.structured_content
+    assert out["status"] == "applied"
+    assert json.loads(write.calls[0].request.content) == {
+        "name": "old",
+        "enabled": False,
+        "secret_ref": "stored-secret",
+    }
+    assert out["diff"] == [{"field": "enabled", "before": True, "after": False}]
+    assert "stored-secret" not in result.content[0].text and "stored-secret" not in prompt.messages[0]
+    assert "body" not in out["request"]
+
+
+@pytest.mark.parametrize("mode", ["auto", "legacy"])
+async def test_update_tool_no_change_sends_nothing_and_asks_nothing(api, thing, mode):
+    api.get("/api/v2/thing/1").respond(json={"result": STORED})
+    write = api.put("/api/v2/thing/1").respond(json={})
+    prompt = confirm_all()
+    out = (
+        await thing({"thing_id": 1, "changes": {"name": "old"}}, elicitation=prompt, mode=mode)
+    ).structured_content
+    assert out["phase"] == "no_change" and out["status"] == "cancelled"
+    assert not prompt.messages and not write.called
+
+
+async def test_update_tool_rejects_unknown_keys_and_empty_patches(api, thing):
+    api.get("/api/v2/thing/1").respond(json={"result": STORED})
+    write = api.put("/api/v2/thing/1").respond(json={})
+    assert (await thing({"thing_id": 1, "changes": {"nmae": "typo"}})).is_error
+    assert (await thing({"thing_id": 1, "changes": {}})).is_error
+    assert (await thing({"thing_id": 1, "changes": {"name": "x"}, "clear": ["name"]})).is_error
+    assert not write.called
+
+
+async def test_update_tool_masked_field_blocks(api, thing):
+    api.get("/api/v2/thing/1").respond(json={"result": {**STORED, "secret_ref": "******"}})
+    write = api.put("/api/v2/thing/1").respond(json={})
+    prompt = confirm_all()
+    out = (await thing({"thing_id": 1, "changes": {"enabled": False}}, elicitation=prompt)).structured_content
+    assert out["phase"] == "blocked" and any("masked" in b for b in out["blockers"])
+    assert not prompt.messages and not write.called
+
+
+@pytest.mark.parametrize("mode", ["auto", "legacy"])
+async def test_update_tool_lost_put_response_is_read_back_without_resending(api, thing, mode):
+    reads = api.get("/api/v2/thing/1").mock(
+        side_effect=lambda request: httpx.Response(
+            200, json={"result": STORED if not write.called else {**STORED, "enabled": False}}
+        )
+    )
+    write = api.put("/api/v2/thing/1").mock(side_effect=httpx.ReadTimeout("lost"))
+    out = (
+        await thing({"thing_id": 1, "changes": {"enabled": False}}, elicitation=confirm_all(), mode=mode)
+    ).structured_content
+    assert write.call_count == 1  # a PUT that is not safe_to_repeat is never resent
+    assert out["status"] == "applied" and out["phase"] == "verified"
+    assert reads.calls[-1].request.url.path == "/api/v2/thing/1"
