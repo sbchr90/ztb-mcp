@@ -7,6 +7,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-23
+
 ### Added
 - Opt-in write tools, off by default. `--enable-write-tools` takes group or tool names; unknown names stop the server.
 - The `triage` group:
@@ -42,5 +44,6 @@ First release.
 - `ztb-mcp --version`. The version is read from `pyproject.toml`.
 - MIT license.
 
-[Unreleased]: https://github.com/sbchr90/ztb-mcp/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/sbchr90/ztb-mcp/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/sbchr90/ztb-mcp/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/sbchr90/ztb-mcp/releases/tag/v0.1.0

@@ -19,3 +19,4 @@
 - [ ] `CHANGELOG.md` has an entry under `## [Unreleased]`, with **Breaking:** marked where it applies
 - [ ] No secrets, `.env` values, `swagger.json` content or real tenant data (names, IPs, IDs) in code, tests, docs or commit messages
 - [ ] README tool table and docs updated, if needed
+- [ ] Maintainer, before merging: README rechecked, version bumped in `pyproject.toml` and `uv.lock`, and `Unreleased` moved to a `## [X.Y.Z]` section (skip for `skip-changelog` PRs)

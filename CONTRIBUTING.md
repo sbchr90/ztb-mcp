@@ -37,6 +37,7 @@ The README's [Development](README.md#development) section has the commands, the 
    If you have a tenant, also run `uv run pytest -m live -s`. If you changed the `Dockerfile` or packaging, run `docker build -t ztb-mcp:test . && uv run pytest -m docker`.
 5. **Update the changelog**: add a line under `## [Unreleased]` in [CHANGELOG.md](CHANGELOG.md). See below.
 6. **Open the PR** and fill in the template. CI must pass: lint, tests on Python 3.12 and 3.15, the Docker image, and the changelog check.
+7. **Before merging**, a maintainer finishes the PR as a release (see [Releasing](#releasing-maintainers)). Contributors don't need to do this step.
 
 Commit messages: an imperative summary line of at most 72 characters ("Add ztb_list_vlans tool"), then a short body explaining *why* when it isn't obvious.
 
@@ -56,19 +57,21 @@ For an MCP server, the "public API" is what agents and users depend on: tool nam
 - Add your entry under `## [Unreleased]`, in the matching group: `### Added`, `### Changed`, `### Deprecated`, `### Removed`, `### Fixed` or `### Security`.
 - Write for users, not for code review. Say what changed for someone running the server, and name tools in backticks.
 - Mark breaking changes with **Breaking:** at the start of the line.
-- Don't change the version in a feature PR; that happens at release time.
-- Changes nobody using the server would notice (CI tweaks, refactors, test-only changes) may skip the changelog. Add the `skip-changelog` label to the PR.
+- Leave the version alone while you work. A maintainer bumps it as the last commit before merging (see below).
+- Changes nobody using the server would notice (CI tweaks, refactors, test-only changes) may skip the changelog. Add the `skip-changelog` label to the PR. These PRs don't bump the version.
 
 ## Releasing (maintainers)
 
-1. On a branch, decide the new version from the `Unreleased` entries using the table above.
-2. Set `version` in `pyproject.toml`, then run `uv lock` so `uv.lock` matches.
-3. In `CHANGELOG.md`:
+Every PR with a changelog entry is released when it merges. A version bump never gets its own PR. Once the PR is reviewed and CI is green, add one last commit to it:
+
+1. **README:** check that it still matches the change, including the tool tables, tool counts, flags, the Status line and the Roadmap.
+2. **Version:** decide the new version from the `Unreleased` entries, using the table above. Set `version` in `pyproject.toml`, then run `uv lock` so `uv.lock` matches.
+3. **Changelog:** in `CHANGELOG.md`:
    - rename `## [Unreleased]` to `## [X.Y.Z] - YYYY-MM-DD`;
    - add a new empty `## [Unreleased]` above it;
    - update the compare links at the bottom.
-4. Open a PR named "Release vX.Y.Z" and merge it once CI is green.
-5. Tag the merge commit and publish the release, using that version's changelog section as the notes:
+4. **Merge** once CI is green again. If another PR merged first, rebase and re-number: the version must be one bump above the version on `main`.
+5. **Tag** the merge commit and publish the release, using that version's changelog section as the notes:
    ```sh
    git checkout main && git pull
    git tag -a vX.Y.Z -m "vX.Y.Z" && git push origin vX.Y.Z
