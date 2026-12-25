@@ -24,10 +24,10 @@ All notable changes to this project are documented here. The format follows
 - Write group names reserved for later tools: `configuration`, `groups`, `policies`, `routing`, `upgrades`, `recovery`, `diagnostics`.
 
 ### Changed
-- `ztb_get_ha_status` reads the cluster's site and pages through that site's gateways. An unknown `cluster_id` is now an error instead of an empty member list.
+- **Breaking:** `ztb_get_ha_status` reads the cluster's site and pages through that site's gateways. An unknown `cluster_id` is now an error instead of an empty member list.
 - A failing endpoint in a combined tool no longer fails the whole tool: the part is reported as `unavailable`, with the error in `errors`.
 - `ztb_get_group_policy` returns the full policy and rule records: `template_id`, `rks`, `is_module`, `disable_log_throttling`, rule `updated_at`, `module_rule_id`, zone types, and negation flags that are off.
-- Write tools reject arguments they don't have, instead of ignoring them.
+- **Breaking:** write tools reject arguments they don't have, instead of ignoring them.
 - A write confirmation lists every target and is never cut off. A change too large to review in one prompt is blocked with a request to split it.
 - After you confirm a write, the server reads the objects again and sends nothing if they changed while you were reading.
 - The write audit log is one JSON line per call, with time, operation ID, tenant reference and plan ID. It is no longer silenced by `--log-level WARNING` or higher, and it also records dry runs and blocked calls.

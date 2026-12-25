@@ -256,6 +256,9 @@ class ZTBClient:
         """
         idempotent = method in IDEMPOTENT_METHODS if safe_to_repeat is None else safe_to_repeat
         retry_statuses = RETRY_STATUSES if idempotent else {429}
+        # True once an earlier attempt may have reached ZTB (5xx, read timeout): the final answer
+        # then no longer says whether the change was applied (a resend may get "not found").
+        earlier_unknown = False
         for attempt in range(1, MAX_ATTEMPTS + 1):
             headers = {}
             if authenticated:
@@ -266,12 +269,14 @@ class ZTBClient:
                 not_sent = isinstance(exc, _NOT_SENT_ERRORS)
                 retryable = idempotent or not_sent
                 if attempt == MAX_ATTEMPTS or not retryable:
-                    raise ZTBError(
-                        f"Could not reach the ZTB API: {exc}", path=path, sent=False if not_sent else None
-                    ) from exc
+                    sent = False if not_sent and not earlier_unknown else None
+                    raise ZTBError(f"Could not reach the ZTB API: {exc}", path=path, sent=sent) from exc
+                earlier_unknown = earlier_unknown or not not_sent
                 await asyncio.sleep(0.5 * 2 ** (attempt - 1))
                 continue
+            response.extensions["ztb_earlier_attempt_unknown"] = earlier_unknown
             if response.status_code in retry_statuses and attempt < MAX_ATTEMPTS:
+                earlier_unknown = earlier_unknown or response.status_code >= 500
                 retry_after = response.headers.get("retry-after", "")
                 delay = float(retry_after) if retry_after.isdigit() else 0.5 * 2 ** (attempt - 1)
                 await asyncio.sleep(min(delay, 10))
@@ -287,12 +292,16 @@ class ZTBClient:
             exc.sent = False  # the request itself was never sent
             raise
         response = await self._send(method, path, **kwargs)
+        earlier_unknown = bool(response.extensions.get("ztb_earlier_attempt_unknown"))
         if response.status_code == 401:
             await self.login(force=True)
             response = await self._send(method, path, **kwargs)
+            earlier_unknown = earlier_unknown or bool(response.extensions.get("ztb_earlier_attempt_unknown"))
+        # An earlier attempt may have been applied, so an error now doesn't mean "nothing changed".
+        sent: bool | None = None if earlier_unknown else True
 
         if response.status_code >= 400:
-            raise ZTBError(_error_message(response), status=response.status_code, path=path)
+            raise ZTBError(_error_message(response), status=response.status_code, path=path, sent=sent)
         if not response.content:
             return None
         try:
@@ -307,7 +316,7 @@ class ZTBClient:
             status = body.get("statusCode")
             if isinstance(status, int) and status >= 400:
                 message = str(body.get("message") or body.get("detail") or "").strip() or "error"
-                raise ZTBError(message, status=status, path=path)
+                raise ZTBError(message, status=status, path=path, sent=sent)
         return body
 
     async def get(self, path: str, params: dict[str, Any] | None = None) -> Any:

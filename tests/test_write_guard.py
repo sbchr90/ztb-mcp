@@ -655,3 +655,90 @@ async def test_update_tool_lost_put_response_is_read_back_without_resending(api,
     assert write.call_count == 1  # a PUT that is not safe_to_repeat is never resent
     assert out["status"] == "applied" and out["phase"] == "verified"
     assert reads.calls[-1].request.url.path == "/api/v2/thing/1"
+
+
+# ---- regressions from the adversarial review --------------------------------------------------
+
+
+async def test_blocker_found_after_confirmation_stops_the_write(settings, api):
+    write = api.put("/api/v2/thing/1").respond(json={})
+    async with ZTBClient(settings) as client:
+        plan = put_plan(await tenant(client), confirm=True)
+        fresh = dataclasses.replace(plan, blockers=("now referenced by a policy",))
+        answer = Approval(AcceptedElicitation(data=_guard.Confirm(confirm=True)), fresh)
+        out = await execute(fake_ctx(client), OPTIONS, plan, answer, False)
+    assert out["phase"] == "blocked" and out["status"] == "cancelled"
+    assert not write.called
+
+
+def test_blockers_and_warnings_are_part_of_the_plan_id():
+    plan = put_plan("t_x")
+    assert dataclasses.replace(plan, blockers=("b",)).plan_id != plan.plan_id
+    assert dataclasses.replace(plan, warnings=("w",)).plan_id != plan.plan_id
+
+
+async def test_4xx_on_a_retry_after_502_is_outcome_unknown_not_nothing_changed(settings, api, transport):
+    seen = []
+    api.get("/api/v2/alarm", params={"tab": "active"}).mock(
+        side_effect=lambda r: httpx.Response(200, json=alarms() if seen else alarms(ALARM))
+    )
+    api.get("/api/v2/alarm", params={"tab": "acknowledged"}).respond(json=alarms())
+
+    def ignore(request):
+        seen.append(1)
+        if len(seen) == 1:
+            return httpx.Response(502)
+        return httpx.Response(400, json={"message": "alarm 7 not found"})
+
+    write = api.delete("/api/v2/alarm/bulkIgnore").mock(side_effect=ignore)
+    result = await call(
+        settings, transport, "ztb_ignore_alarms", {"alarm_ids": [7]}, elicitation=confirm_all()
+    )
+    assert write.call_count == 2  # safe_to_repeat: the 502 is retried once
+    assert "nothing was changed" not in result.content[0].text
+    assert result.structured_content["phase"] == "verified"  # the read-back shows it was ignored
+
+
+async def test_recurring_threat_does_not_reprompt_or_block(settings, api, transport):
+    lookups = []
+
+    def lookup(request):
+        lookups.append(1)
+        row = {"id": "abc123", "attack_type": "scan", "count": len(lookups), "updated_at": f"t{len(lookups)}"}
+        return httpx.Response(200, json={"result": {"rows": [row]}})
+
+    api.get("/api/v2/compromised-device/get/Active").mock(side_effect=lookup)
+    write = api.delete("/api/v2/compromised-device/bulkIgnore").respond(json={})
+    for mode in ("auto", "legacy"):
+        prompt = confirm_all()
+        result = await call(
+            settings,
+            transport,
+            "ztb_ignore_compromised_devices",
+            {"ids": ["abc123"]},
+            elicitation=prompt,
+            mode=mode,
+        )
+        assert len(prompt.messages) == 1, mode
+        assert result.structured_content["status"] == "applied", mode
+    assert write.call_count == 2
+
+
+async def test_dot_segment_cannot_reach_a_mass_delete(settings, api):
+    mass = api.delete("/api/v2/groups").respond(json={})
+    async with ZTBClient(settings) as client:
+        for path in ("/api/v2/groups/.", "/api/v2/groups/%2E", "/api/v2/groups/x/.."):
+            plan = put_plan(await tenant(client), method="DELETE", path=path, body=None)
+            out = await execute(fake_ctx(client), OPTIONS, plan, NO_PROMPT, False)
+            assert out["phase"] == "blocked", path
+    assert not mass.called
+
+
+@pytest.mark.parametrize("value", [".", "..", "..."])
+def test_seg_rejects_dot_segments(value):
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    from ztb_mcp.tools._common import seg
+
+    with pytest.raises(ToolError):
+        seg(value)

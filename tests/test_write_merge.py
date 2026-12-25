@@ -151,3 +151,30 @@ def test_sensitive_nested_values_are_redacted_in_the_diff():
 def test_is_masked():
     assert all(is_masked(v) for v in ("***", "********", "<hidden>", "REDACTED", "xxxx"))
     assert not any(is_masked(v) for v in ("", "abc", "x*y", 0, None))
+
+
+# ---- regressions from the adversarial review --------------------------------------------------
+
+
+class PeersPatch(Patch):
+    peers: list[dict] | None = None
+    bgp: dict | None = None
+    name: str | None = None
+
+
+PEERS_CONTRACT = UpdateContract(fields=("peers", "bgp", "name"), clearable={"bgp": None})
+
+
+def test_list_and_cleared_dict_diffs_do_not_leak_nested_secrets():
+    raw = {"peers": [{"ip": "10.0.0.1", "password": "s3cret-pw"}], "bgp": {"asn": 65000, "psk": "s3cret-psk"}}
+    raw["name"] = "a"
+    changed = merge_update(raw, PeersPatch(peers=[{"ip": "10.0.0.2"}]), PEERS_CONTRACT)
+    cleared = merge_update(raw, None, PEERS_CONTRACT, clear=["bgp"])
+    assert "s3cret" not in repr(changed.diff) + repr(cleared.diff)
+
+
+@pytest.mark.parametrize("patch", [PeersPatch(bgp={"asn": 65001}), PeersPatch(name="b")])
+def test_nested_masked_values_block_the_send(patch):
+    raw = {"bgp": {"asn": 65000, "password": "********"}, "peers": [], "name": "a"}
+    update = merge_update(raw, patch, PEERS_CONTRACT)
+    assert any("bgp.password" in b for b in update.blockers)

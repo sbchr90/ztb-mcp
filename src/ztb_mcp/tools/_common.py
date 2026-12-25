@@ -56,8 +56,15 @@ def get_client(ctx: Context) -> ZTBClient:
 
 
 def seg(value: object) -> str:
-    """Encode a value for use as one URL path segment, so it can't add path components."""
-    return quote(str(value), safe="")
+    """Encode a value for use as one URL path segment, so it can't add path components.
+
+    "." and ".." are rejected: quote() leaves dots alone, and the URL layer would resolve them,
+    turning "/groups/.." into a request on the parent path.
+    """
+    text = str(value)
+    if text.strip(".") == "" and text:
+        raise ToolError(f"{text!r} is not a valid ID")
+    return quote(text, safe="")
 
 
 def _tool_error(exc: ZTBError, hint: str) -> ToolError:

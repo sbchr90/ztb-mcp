@@ -11,9 +11,10 @@ An update tool takes the target's ID plus a `changes: <Resource>Patch` model and
   rule's `dst_zone_negate` is sent as `dst_zone_group_negate`, and a stored secret such as a BGP
   `psk` is copied into `password` server-side, never shown;
 - blocks the send if a body field the caller isn't changing is missing from the GET (a Go backend
-  would reset it to its zero value) or looks masked (`****`), because sending it back would
-  overwrite the real value;
-- returns the redacted field-level diff, which is all the LLM sees (plans set show_body=False).
+  would reset it to its zero value), or if any value copied from the stored object, at any nesting
+  depth, looks masked (`****`), because sending it back would overwrite the real value;
+- returns the redacted field-level diff (nested objects and lists in it are redacted too), which is
+  all the LLM sees (plans set show_body=False).
 
 Patch models subclass `Patch` (extra="forbid"), so unknown keys inside `changes` are rejected.
 No `from __future__ import annotations` (see _guard.py).
@@ -27,7 +28,7 @@ from typing import Any
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict
 
-from ...shaping import is_sensitive
+from ...shaping import is_sensitive, redact
 
 MASKED = re.compile(r"^(\*+|x{4,}|•+|<?(hidden|redacted|masked|encrypted)>?)$", re.IGNORECASE)
 REDACTED = "<redacted>"
@@ -85,7 +86,18 @@ def deep_merge(base: Any, change: Any) -> Any:
 def _shown(path: str, value: Any, secret: bool) -> Any:
     if secret or is_sensitive(path.rsplit(".", 1)[-1]):
         return REDACTED
+    if isinstance(value, (dict, list)):
+        return redact(value)  # a whole object or list in the diff: drop secrets nested inside it
     return value
+
+
+def masked_paths(value: Any, path: str) -> list[str]:
+    """Paths of every masked leaf in `value` (nested dicts and lists included)."""
+    if isinstance(value, dict):
+        return [p for k, v in value.items() for p in masked_paths(v, f"{path}.{k}")]
+    if isinstance(value, list):
+        return [p for i, v in enumerate(value) for p in masked_paths(v, f"{path}[{i}]")]
+    return [path] if is_masked(value) else []
 
 
 def field_diff(path: str, before: Any, after: Any, *, secret: bool = False) -> list[dict[str, Any]]:
@@ -152,14 +164,23 @@ def merge_update(
                         f"{name}: missing from the current object, and sending the update would reset it"
                     )
                 continue
-            if is_masked(before):
-                blockers.append(f"{name}: the stored value is masked, and sending it back would overwrite it")
+            for masked in masked_paths(before, name):
+                blockers.append(
+                    f"{masked}: the stored value is masked, and sending it back would overwrite it"
+                )
             body[name] = before
             continue
         if name in clear:
             after = contract.clearable[name]
         else:
             after = deep_merge(before, patch[name])
+            # Nested values the caller didn't set come from the stored object: a masked one there
+            # would overwrite the real value. (A mask the caller typed in is their own value.)
+            for masked in masked_paths(after, name):
+                if masked not in masked_paths(patch[name], name):
+                    blockers.append(
+                        f"{masked}: the stored value is masked, and sending it back would overwrite it"
+                    )
         body[name] = after
         diff += field_diff(name, before, after, secret=name in contract.secret)
     return Update(body, tuple(diff), tuple(blockers))

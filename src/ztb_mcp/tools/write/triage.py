@@ -212,11 +212,23 @@ async def _group_rec(ctx: Context, rec_id: int) -> dict[str, Any]:
     return pick((body or {}).get("result", body) or {}, GROUP_REC_FIELDS)
 
 
+# What a triage plan is bound to: the target and its triage state. Occurrence counters and
+# row-touch times (count, updated_at, last_seen...) move while a threat is active, and must not
+# count as drift, or every confirmation round would see a "changed" plan.
+ALARM_IDENTITY = ("alarm_id", "state", "status", "severity", "site_id")
+COMPROMISED_IDENTITY = ("id", "attack_type", "status", "is_quarantined", "site_id")
+
+
+def _identity(records: list[dict[str, Any]], keys: tuple[str, ...]) -> list[dict[str, Any]]:
+    return [{k: r.get(k) for k in keys} for r in records]
+
+
 # ---- plans --------------------------------------------------------------------------------------
 
 
 async def _plan_acknowledge_alarms(ctx: Context, alarm_ids: list[int]) -> Plan:
     ids = check_ids(alarm_ids, "alarm")
+    current = await _find_alarms(ctx, ids, ("active",))
     return Plan(
         tool="ztb_acknowledge_alarms",
         action=f"acknowledge {len(ids)} alarm(s)",
@@ -224,7 +236,8 @@ async def _plan_acknowledge_alarms(ctx: Context, alarm_ids: list[int]) -> Plan:
         path="/api/v2/alarm/bulkAcknowledge",
         body={"ids": ids},
         finalize=_stamped,
-        current=await _find_alarms(ctx, ids, ("active",)),
+        current=current,
+        identity=_identity(current, ALARM_IDENTITY),
         targets=ids,
         confirm=False,
         tenant_ref=await tenant_of(ctx),
@@ -236,6 +249,7 @@ async def _plan_acknowledge_alarms(ctx: Context, alarm_ids: list[int]) -> Plan:
 
 async def _plan_ignore_alarms(ctx: Context, alarm_ids: list[int]) -> Plan:
     ids = check_ids(alarm_ids, "alarm")
+    current = await _find_alarms(ctx, ids, ("active", "acknowledged"))
     return Plan(
         tool="ztb_ignore_alarms",
         action=f"ignore (dismiss) {len(ids)} alarm(s)",
@@ -243,7 +257,8 @@ async def _plan_ignore_alarms(ctx: Context, alarm_ids: list[int]) -> Plan:
         path="/api/v2/alarm/bulkIgnore",
         body={"ids": ids},
         finalize=_stamped,
-        current=await _find_alarms(ctx, ids, ("active", "acknowledged")),
+        current=current,
+        identity=_identity(current, ALARM_IDENTITY),
         targets=ids,
         tenant_ref=await tenant_of(ctx),
         preview_fields=ALARM_PREVIEW,
@@ -256,6 +271,7 @@ async def _plan_ignore_alarms(ctx: Context, alarm_ids: list[int]) -> Plan:
 
 async def _plan_acknowledge_compromised(ctx: Context, ids: list[str]) -> Plan:
     ids = check_ids(ids, "compromised-device")
+    current = await _find_compromised(ctx, ids)
     return Plan(
         tool="ztb_acknowledge_compromised_devices",
         action=f"acknowledge {len(ids)} compromised-device threat(s)",
@@ -263,7 +279,8 @@ async def _plan_acknowledge_compromised(ctx: Context, ids: list[str]) -> Plan:
         path="/api/v2/compromised-device/bulkAcknowledge",
         body={"ids": ids},
         finalize=_stamped,
-        current=await _find_compromised(ctx, ids),
+        current=current,
+        identity=_identity(current, COMPROMISED_IDENTITY),
         targets=ids,
         confirm=False,
         tenant_ref=await tenant_of(ctx),
@@ -274,6 +291,7 @@ async def _plan_acknowledge_compromised(ctx: Context, ids: list[str]) -> Plan:
 
 async def _plan_ignore_compromised(ctx: Context, ids: list[str]) -> Plan:
     ids = check_ids(ids, "compromised-device")
+    current = await _find_compromised(ctx, ids)
     return Plan(
         tool="ztb_ignore_compromised_devices",
         action=f"ignore (dismiss) {len(ids)} compromised-device threat(s)",
@@ -281,7 +299,8 @@ async def _plan_ignore_compromised(ctx: Context, ids: list[str]) -> Plan:
         path="/api/v2/compromised-device/bulkIgnore",
         body={"ids": ids},
         finalize=_stamped,
-        current=await _find_compromised(ctx, ids),
+        current=current,
+        identity=_identity(current, COMPROMISED_IDENTITY),
         targets=ids,
         tenant_ref=await tenant_of(ctx),
         preview_fields=COMPROMISED_PREVIEW,

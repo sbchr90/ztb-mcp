@@ -250,6 +250,8 @@ class Plan:
             "mode": self.mode,
             "steps": [s.preview() | {"body": s.body} for s in self.steps],
             "checks": [(c.name, c.passed, c.required) for c in self.checks],
+            "blockers": list(self.blockers),
+            "warnings": list(self.warnings),
             "no_change": self.no_change,
         }
         text = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
@@ -421,7 +423,7 @@ def confirmation_message(plan: Plan) -> str:
         request = f"{plan.method} {plan.path}"
     message = f"ztb-mcp wants to: {plan.action}\n\nRequest: {request}\n\nPlan ID: {plan.plan_id}"
     if plan.diff is not None:
-        message += f"\n\nChanges:\n{_dump(_sanitize(list(plan.diff)))}"
+        message += f"\n\nChanges:\n{_dump(_sanitize(redact(list(plan.diff))))}"
     if plan.warnings:
         message += "\n\nWarnings:\n" + "\n".join(f"- {_sanitize(w)}" for w in plan.warnings)
     if plan.dependencies:
@@ -663,7 +665,7 @@ def _result(plan: Plan, status: str, phase: str, operation_id: str, **extra: Any
     if plan.targets is not None:
         out["targets"] = plan.targets
     if plan.diff is not None:
-        out["diff"] = list(plan.diff)
+        out["diff"] = redact(list(plan.diff))
     if plan.warnings:
         out["warnings"] = list(plan.warnings)
     if plan.dependencies:
@@ -739,6 +741,18 @@ async def execute(
             message="The user did not confirm the change. Nothing was changed; do not retry unless asked.",
         )
     fresh = answer.fresh if isinstance(answer, Approval) else None
+    late = await blockers(ctx, options, fresh, None) if fresh is not None else []
+    if late:
+        _audit(plan, "blocked", operation_id, reason="blocked_after_confirmation")
+        return _result(
+            plan,
+            "cancelled",
+            "blocked",
+            operation_id,
+            blockers=late,
+            current=clean(fresh.current),
+            message="Blocked after confirmation: a fresh read found a blocker. Nothing was changed.",
+        )
     if fresh is not None and fresh.plan_id != plan.plan_id:
         _audit(plan, "blocked", operation_id, reason="changed_after_confirmation")
         return _result(

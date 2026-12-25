@@ -11,6 +11,9 @@ Kept outside `tools/write/` so the static test that scans write modules for forb
 from __future__ import annotations
 
 import re
+from urllib.parse import unquote
+
+import httpx
 
 _ANY_METHOD = re.compile(
     r"api-key-auth|/api/v2/auth/|/pse/certs|terminalsession|password-reset|activation|/broker/"
@@ -38,7 +41,23 @@ _BY_METHOD: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
 
 def forbidden(method: str, path: str) -> str | None:
     """Why this request must never be sent, or None if it may be."""
-    path = path.split("?", 1)[0]
+    raw = path.split("?", 1)[0]
+    # Match what will actually be requested: httpx removes dot segments ("/groups/." -> "/groups"),
+    # and a server may decode %2E or %2F. Check every form, so no spelling slips past the list.
+    forms = {
+        raw,
+        httpx.URL("http://ztb" + raw).path,
+        unquote(raw),
+        httpx.URL("http://ztb" + unquote(raw)).path,
+    }
+    for form in sorted(forms):
+        reason = _check(method, form)
+        if reason:
+            return reason
+    return None
+
+
+def _check(method: str, path: str) -> str | None:
     if _ANY_METHOD.search(path):
         return f"{path} is a forbidden endpoint for write tools"
     for denied_method, pattern in _BY_METHOD:
