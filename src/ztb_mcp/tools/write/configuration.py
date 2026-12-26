@@ -474,6 +474,7 @@ async def _plan_network(
     warnings: tuple[str, ...] = (),
     dhcp_profile_id: int | None = None,
     lan_only: bool = False,
+    extra_blockers: tuple[str, ...] = (),
     verify_with: dict[str, Any] | None = None,
 ) -> Plan:
     network = await _network(ctx, network_id)
@@ -483,7 +484,7 @@ async def _plan_network(
         checks.append(Check("cluster exists", False, True, "the network has no cluster_id"))
     row, row_check = await _network_row(ctx, network)
     checks.append(row_check)
-    blockers: list[str] = []
+    blockers: list[str] = list(extra_blockers)
     if lan_only and not is_lan(network):
         blockers.append("only LAN networks can be changed with this tool (this one is a WAN or HA network)")
     raw: dict[str, Any] = {}

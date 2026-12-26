@@ -92,6 +92,8 @@ ROUTE_INTERFACE_TYPES = frozenset({"lan", "wan"})
 BGP_ID_NAMESPACE = uuid.UUID("5d1f6c2e-8b0a-4f43-9a5e-3c7d2b9e4a10")
 # A per-process key: the stored BGP password is part of a plan's identity only as an HMAC with it,
 # so a changed password is detected as drift but the plan_id reveals nothing about the password.
+# Because the key is random per process, a plan_id from a dry run in one server process doesn't
+# match in another (expected_plan_id then blocks, which fails safe).
 _PROCESS_KEY = secrets.token_bytes(32)
 PASSWORD_PLACEHOLDER = "<stored password, sent back unchanged>"
 NETWORK_NAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,15}$"
@@ -619,6 +621,21 @@ async def _bgp_site(ctx: Context, cluster_id: int) -> tuple[str | None, list[str
     return site["site_id"], []
 
 
+PEER_TELEMETRY = ("status", "status_updated_at")
+
+
+def _peer_view(row: dict[str, Any]) -> dict[str, Any]:
+    """The peer as shown in a confirmation: without its live session status, which the gateways
+    report on their own. A question whose text changes is asked again on every round."""
+    return {k: v for k, v in shape_bgp_peer(row).items() if k not in PEER_TELEMETRY}
+
+
+def _peer_status(row: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not row:
+        return None
+    return {k: row.get(k) for k in PEER_TELEMETRY if row.get(k) is not None} or None
+
+
 def _peer_identity(row: dict[str, Any]) -> dict[str, Any]:
     keys = (*BGP_PUT_FIELDS, "id", "cluster_id", "updated_at")
     out = {k: row.get(k) for k in keys}
@@ -778,7 +795,8 @@ async def _plan_update_bgp(
     checks = list(await scope_checks(ctx, cluster_id=cluster_id))
     row, rows, list_check = await _peer(ctx, cluster_id, bgp_id)
     checks.append(list_check)
-    blockers: list[str] = []
+    # The PUT names only site_id + bgp_id: on a site with several clusters it could hit another one.
+    _, blockers = await _bgp_site(ctx, cluster_id)
     if not bgp_id:
         blockers.append("the peer has no bgp_id, so the API can't address it: edit it in the ZTB admin UI")
     if row is None:
@@ -843,8 +861,9 @@ async def _plan_update_bgp(
         path="/api/v3/Bgp/config",
         body=body,
         finalize=finalize,
-        current=shape_bgp_peer(row) if row else {"bgp_id": bgp_id},
+        current=_peer_view(row) if row else {"bgp_id": bgp_id},
         identity=_peer_identity(row),
+        observed=_peer_status(row),
         targets=[bgp_id],
         tenant_ref=await tenant_of(ctx),
         diff=tuple(diff),
@@ -883,7 +902,7 @@ async def _plan_delete_bgp(ctx: Context, cluster_id: int, bgp_id: str) -> Plan:
             return readback("failed", read_back="the peer is still listed")
         return readback("verified" if fetched.complete else "unknown", read_back="gone from the peer list")
 
-    shown = shape_bgp_peer(row) if row else {"bgp_id": bgp_id}
+    shown = _peer_view(row) if row else {"bgp_id": bgp_id}
     return Plan(
         tool="ztb_delete_bgp_peer",
         action=f"delete BGP peer {bgp_id or '(no bgp_id)'} of cluster {cluster_id}",
@@ -892,6 +911,7 @@ async def _plan_delete_bgp(ctx: Context, cluster_id: int, bgp_id: str) -> Plan:
         params=params,
         current=shown,
         identity=_peer_identity(row or {}),
+        observed=_peer_status(row),
         targets=[bgp_id],
         tenant_ref=await tenant_of(ctx),
         blockers=tuple(blockers),
@@ -995,6 +1015,15 @@ async def _plan_create_network(
             )
         if any(str(r.get("name", "")).casefold() == name.casefold() for r in rows):
             blockers.append(f"the site already has a network named {name!r}")
+        # ZTB's ip-range-validation is only verified for a range equal to or inside an existing one,
+        # so check every overlap (including a new range that contains an existing one) locally too.
+        for r in rows:
+            try:
+                existing = ipaddress.ip_network(f"{r.get('ip_range')}/{r.get('subnet')}", strict=False)
+            except ValueError:
+                continue
+            if existing.version == net.version and existing.overlaps(net):
+                blockers.append(f"{net} overlaps network {r.get('name')!r} ({existing})")
         vlan_exists, vlan_detail = await _validation(
             ctx, "/api/v2/Network/vlan-validation", {"site_id": site_id, "vlan_tag": vlan_id}, "vlanExists"
         )
@@ -1112,6 +1141,25 @@ async def _plan_update_network(ctx: Context, network_id: str, changes: NetworkPa
         values["max_devices"] = str(values["max_devices"])  # stored as a digit string
     if not values:
         raise ToolError("Nothing to change: set name, display_name or max_devices")
+    blockers: list[str] = []
+    if values.get("name") is not None:
+        # Network names identify networks in ZTB's UI (and the create read-back): keep them unique.
+        network = await get_network(ctx, network_id)
+        site = (await cluster_index(ctx)).sites.get(cluster_int(network))
+        if site is None:
+            blockers.append("the network's site can't be determined, so the new name can't be checked")
+        else:
+            fetched = await site_networks(ctx, site["site_id"])
+            if not fetched.complete:
+                blockers.append(f"the site's network list is incomplete ({fetched.reason})")
+            wanted = values["name"].casefold()
+            if any(
+                isinstance(r, dict)
+                and str(r.get("id")) != network_id
+                and str(r.get("name", "")).casefold() == wanted
+                for r in fetched.rows
+            ):
+                blockers.append(f"the site already has another network named {values['name']!r}")
     return await _plan_network(
         ctx,
         "ztb_update_network",
@@ -1119,6 +1167,7 @@ async def _plan_update_network(ctx: Context, network_id: str, changes: NetworkPa
         values,
         f"change network {network_id}",
         lan_only=True,
+        extra_blockers=tuple(blockers),
         verify_with={"tool": "ztb_get_network", "arguments": {"network_id": network_id}},
     )
 
@@ -1158,9 +1207,10 @@ async def _plan_delete_network(ctx: Context, network_id: str) -> Plan:
         ctx, f"/api/v2/Network/assignments/{seg(network_id)}", {"page": 0, "limit": 1}
     )
     count = (result_of(assignments.body) or {}).get("count") if assignments.availability == "ok" else None
+    # The live device count goes to `observed` only: devices come and go, and the prompt and the
+    # plan_id must not change with them.
     if isinstance(count, int):
-        if count:
-            warnings.append(f"{count} device(s) are assigned to this network")
+        warnings.append("devices assigned to it lose connectivity: see observed.assigned_devices")
     else:
         warnings.append("the devices assigned to this network could not be counted")
 
@@ -1188,7 +1238,6 @@ async def _plan_delete_network(ctx: Context, network_id: str) -> Plan:
         "network": str(cidr) if cidr else None,
         "zone": network.get("zone"),
         "cluster_id": cluster_id,
-        "assigned_devices": count,
     }
     return Plan(
         tool="ztb_delete_network",

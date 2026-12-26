@@ -448,7 +448,7 @@ FORBIDDEN_IN_WRITE_TOOLS = (
     "/api/v3/pub/",
     "reset-kibana-credentials",
     # machine-to-machine and release distribution
-    "bgpstatusall",
+    "bgpstatus",
     "updateVrrpState",
     "ipsec-status",
     "execute-cmd",

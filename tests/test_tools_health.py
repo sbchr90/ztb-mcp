@@ -250,3 +250,29 @@ async def test_prediction_negation_and_no_match(api, call):
     assert out["decision"] == "drop" and out["matched_rule"]["rule_id"] == 1
     bad = await call("ztb_predict_policy_decision", {"site_id": SITE_ID, "src_ip": "x", "dst_ip": "10.0.0.2"})
     assert bad.is_error
+
+
+async def test_diff_is_unknown_not_changed_when_a_section_failed_to_load(api, call):
+    snapshot_routes(api)
+    base = (await call("ztb_get_configuration_snapshot", {"cluster_id": 7})).structured_content
+    assert base["incomplete"] == []
+    api.get("/api/v3/vrrp/config/7").respond(500, json={"message": "transient"})
+    by_hash = (
+        await call("ztb_get_configuration_diff", {"cluster_id": 7, "baseline_hash": base["content_hash"]})
+    ).structured_content
+    assert by_hash["changed"] is None and by_hash["incomplete"] == ["vrrp_config"]
+    full = (await call("ztb_get_configuration_diff", {"cluster_id": 7, "baseline": base})).structured_content
+    assert full["changed"] is None and full["sections"]["vrrp_config"] == "unknown"
+
+
+async def test_diff_is_unknown_when_the_same_section_failed_for_the_baseline_too(api, call):
+    snapshot_routes(api)
+    api.get("/api/v3/vrrp/config/7").respond(500, json={"message": "transient"})
+    base = (await call("ztb_get_configuration_snapshot", {"cluster_id": 7})).structured_content
+    assert base["incomplete"] == ["vrrp_config"]
+    by_hash = (
+        await call("ztb_get_configuration_diff", {"cluster_id": 7, "baseline_hash": base["content_hash"]})
+    ).structured_content
+    assert by_hash["changed"] is None
+    full = (await call("ztb_get_configuration_diff", {"cluster_id": 7, "baseline": base})).structured_content
+    assert full["changed"] is None and full["sections"]["vrrp_config"] == "unknown"

@@ -172,10 +172,17 @@ async def test_upgrade_status_in_progress_failed_and_unknown(api, call):
     out = (await call("ztb_get_upgrade_status", {"cluster_id": 7})).structured_content
     assert out["phase"] == "in_progress" and out["target_version"] == target
 
+    # Gateway error text is free text that is often set in normal operation: evidence, not a verdict.
     api.get(f"/api/v3/Gateway/id/{GW_B}").respond(
-        json={
-            "result": member(GW_B, "backup", "standby", desired_version=target, error="image install failed")
-        }
+        json={"result": member(GW_B, "backup", "standby", desired_version=target, error="some error text")}
+    )
+    noisy = (await call("ztb_get_upgrade_status", {"cluster_id": 7})).structured_content
+    assert noisy["phase"] == "in_progress"
+    assert any("error text" in r for r in noisy["reasons"])
+
+    images = {"images": [{"version": target, "state": "download_failed", "status": "", "is_default": False}]}
+    api.get(f"/api/v3/Gateway/id/{GW_B}").respond(
+        json={"result": member(GW_B, "backup", "standby", desired_version=target, sw_image_status=images)}
     )
     failed = (await call("ztb_get_upgrade_status", {"cluster_id": 7})).structured_content
     assert failed["phase"] == "failed"

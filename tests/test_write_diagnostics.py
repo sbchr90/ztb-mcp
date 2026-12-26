@@ -53,7 +53,48 @@ async def test_speed_test_triggers_on_a_wan_interface(settings, api, transport):
     out = (await run(settings, transport, elicitation=ask)).structured_content
     assert sent(write) == {"gateway_id": GW_ID, "interface_id": "iface-wan-1"}
     assert out["phase"] == "accepted" and not others.called
-    assert "saturates" in ask.messages[0] and "1 ran in the last 24 h" in ask.messages[0]
+    assert "saturates" in ask.messages[0]
+    # the rolling 24 h count drifts on its own: it is observed, never in the prompt or the plan_id
+    assert out["observed"]["tests_last_24h"] == 1 and '"tests_last_24h"' not in ask.messages[0]
+
+
+async def test_speed_test_limit_counts_unreadable_history_keys(settings, api, transport):
+    body = interfaces()
+    now = datetime.now(UTC)
+    body[0]["interfaces"][0]["if_stats"]["isp_speedtest_history"] = {
+        (now - timedelta(hours=h)).strftime("%Y-%m-%d %H:%M:%S +0000 UTC"): {} for h in (1, 2, 3, 4)
+    }
+    api.get("/api/v2/Gateway/interfaces").respond(json=body)
+    write = api.post("/api/v3/Gateway/trigger-speed-test").respond(json={"statusCode": 200})
+    others = other_writes(api)
+    out = (await run(settings, transport, elicitation=prompt())).structured_content
+    assert out["phase"] == "blocked" and not write.called and not others.called
+    assert any("4 speed tests ran" in b for b in out["blockers"])
+
+
+async def test_speed_test_plan_id_ignores_tests_aging_out(settings, api, transport):
+    now = datetime.now(UTC)
+    newest, oldest = (
+        (now - timedelta(hours=1)).isoformat(),
+        (now - timedelta(hours=23, minutes=59)).isoformat(),
+    )
+    body = interfaces()
+    history = body[0]["interfaces"][0]["if_stats"]["isp_speedtest_history"]
+    history.update({newest: {}, oldest: {}})
+    listing = api.get("/api/v2/Gateway/interfaces").respond(json=body)
+    write = api.post("/api/v3/Gateway/trigger-speed-test").respond(json={"statusCode": 200})
+    args = {"gateway_id": GW_ID, "interface_name": "ge1"}
+    dry = (
+        await call(settings, transport, "diagnostics", "ztb_run_speed_test", {**args, "dry_run": True})
+    ).structured_content
+    # the older test leaves the 24 h window: the count drops, the newest test is the same
+    history[(now - timedelta(hours=24, minutes=30)).isoformat()] = history.pop(oldest)
+    listing.respond(json=body)
+    real = {**args, "expected_plan_id": dry["plan_id"]}
+    out = (
+        await call(settings, transport, "diagnostics", "ztb_run_speed_test", real, elicitation=prompt())
+    ).structured_content
+    assert write.call_count == 1 and out["phase"] == "accepted", out
 
 
 @pytest.mark.parametrize(

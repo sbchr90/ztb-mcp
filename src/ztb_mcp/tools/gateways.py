@@ -112,8 +112,14 @@ def speed_test_info(iface: dict[str, Any], now: datetime | None = None) -> dict[
     times = [(t, key) for key in history if (t := _parse_time(key)) is not None]
     if times:
         last["at"] = max(times)[1]
-    recent = sum(1 for t, _ in times if now - t <= SPEED_TEST_WINDOW)
-    return {"last": last or None, "tests_last_24h": recent, "pending_at": pending}
+    # A history key that isn't a readable time counts as recent: the speed test tool's daily-limit
+    # check must not let a test through because a time format changed.
+    unreadable = len(history) - len(times)
+    recent = sum(1 for t, _ in times if now - t <= SPEED_TEST_WINDOW) + unreadable
+    out: dict[str, Any] = {"last": last or None, "tests_last_24h": recent, "pending_at": pending}
+    if unreadable:
+        out["unreadable_history_entries"] = unreadable
+    return out
 
 
 def _site_of(sites: dict[int, dict[str, Any]], gateway: dict[str, Any]) -> dict[str, Any]:

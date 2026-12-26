@@ -678,7 +678,9 @@ def register(mcp: MCPServer) -> None:
         """Compare a cluster's configuration now with an earlier ztb_get_configuration_snapshot.
         Give the snapshot (baseline) for a structured diff (added/removed/changed paths, at most 200
         entries) and per-section hash comparison, or only its content_hash (baseline_hash) for
-        changed true/false. The server keeps no history: the baseline is whatever you pass."""
+        changed true/false. changed is null when a section could not be compared (it failed to
+        load now or in the baseline: see incomplete and sections). The server keeps no history: the
+        baseline is whatever you pass."""
         kind, _ = require_one(baseline=baseline, baseline_hash=baseline_hash)
         if kind == "baseline":
             size = len(json.dumps(baseline, default=str))
@@ -690,7 +692,10 @@ def register(mcp: MCPServer) -> None:
             old_hashes = baseline.get("section_hashes")
             if not isinstance(old_snapshot, dict) and not isinstance(old_hashes, dict):
                 raise ToolError("The baseline has neither snapshot nor section_hashes")
-            names = set(old_snapshot or {}) | set(old_hashes or {})
+            failed_before = baseline.get("incomplete")
+            failed_before = [str(n) for n in failed_before] if isinstance(failed_before, list) else []
+            # Sections that failed when the baseline was taken still belong to it: report them unknown.
+            names = set(old_snapshot or {}) | set(old_hashes or {}) | set(failed_before)
             wanted = [s for s in SNAPSHOT_SECTIONS if s in names]
             if not wanted:
                 raise ToolError("The baseline names no known snapshot section")
@@ -705,22 +710,34 @@ def register(mcp: MCPServer) -> None:
         }
         if kind == "baseline_hash":
             out["baseline_hash"] = baseline_hash
-            out["changed"] = baseline_hash != now["content_hash"]
+            if now["incomplete"]:
+                # A section that failed to load changes the hash (or, if it also failed for the
+                # baseline, was never compared): either way the hash can't answer.
+                out["changed"] = None
+                out["changed_reason"] = "sections failed to load (see incomplete): pass the whole snapshot"
+            else:
+                out["changed"] = baseline_hash != now["content_hash"]
             out["sections"] = wanted
             return out
+        unreadable = set(now["incomplete"]) | set(failed_before)
         if not isinstance(old_hashes, dict) or not old_hashes:
             old_hashes = {n: canonical_hash(v) for n, v in (old_snapshot or {}).items()}
         per_section = {}
         for name in wanted:
             before, after = old_hashes.get(name), now["section_hashes"].get(name)
-            if after is None:
-                per_section[name] = "unknown"
+            if after is None or name in unreadable:
+                per_section[name] = "unknown"  # not read now, or not read when the baseline was taken
             elif before is None:
                 per_section[name] = "added"
             else:
                 per_section[name] = "unchanged" if before == after else "changed"
         out["sections"] = per_section
-        out["changed"] = any(v != "unchanged" for v in per_section.values())
+        if any(v in ("changed", "added") for v in per_section.values()):
+            out["changed"] = True
+        elif any(v == "unknown" for v in per_section.values()):
+            out["changed"] = None  # nothing changed among the sections that could be compared
+        else:
+            out["changed"] = False
         if isinstance(old_snapshot, dict):
             entries = []
             for name in wanted:

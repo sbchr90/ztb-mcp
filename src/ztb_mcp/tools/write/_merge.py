@@ -8,8 +8,9 @@ An update tool takes the target's ID plus a `changes: <Resource>Patch` model and
   is rejected as ambiguous);
 - merges nested objects deeply (lists are replaced as a whole);
 - maps GET field names to the PUT body's names (`UpdateContract.get_names`), so for example a
-  rule's `dst_zone_negate` is sent as `dst_zone_group_negate`, and a stored secret such as a BGP
-  `psk` is copied into `password` server-side, never shown;
+  rule's `dst_zone_negate` is sent as `dst_zone_group_negate` (a stored secret the PUT must carry,
+  such as a BGP `psk` sent as `password`, is not handled here: the plan adds it on the wire only,
+  in Plan.finalize, so it never enters the diff or the plan hash);
 - blocks the send if a body field the caller isn't changing is missing from the GET (a Go backend
   would reset it to its zero value), or if any value copied from the stored object, at any nesting
   depth, looks masked (`****`), because sending it back would overwrite the real value;

@@ -859,7 +859,8 @@ async def test_delete_network_blocks_on_routes_into_it_and_counts_devices(settin
     others = other_writes(api)
     out = (await run(settings, transport, "ztb_delete_network", {"network_id": NET_ID})).structured_content
     assert out["phase"] == "blocked" and any(ROUTE_ID in b for b in out["blockers"])
-    assert any("12 device(s)" in w for w in out["warnings"]) and not others.called
+    assert out["observed"] == {"assigned_devices": 12} and not others.called
+    assert not any("12" in w for w in out["warnings"])
 
 
 async def test_delete_network_reads_back_404(settings, api, transport):
@@ -880,3 +881,87 @@ async def test_delete_network_reads_back_404(settings, api, transport):
     ).structured_content
     assert write.call_count == 1 and not others.called
     assert out["phase"] == "verified" and "10.0.40.0/24" in ask.messages[0]
+
+
+# ---- review regressions --------------------------------------------------------------------------
+
+
+async def test_update_bgp_peer_is_blocked_on_a_site_with_several_clusters(settings, api, transport):
+    # The PUT names only site_id + bgp_id, so on a multi-cluster site it could hit another cluster.
+    bgp_routes(api, [peer()], clusters=(7, 8))
+    others = other_writes(api)
+    args = {"cluster_id": 7, "bgp_id": "peer-a", "changes": {"hold_time": 90}}
+    out = (await run(settings, transport, "ztb_update_bgp_peer", args)).structured_content
+    assert out["phase"] == "blocked" and not others.called
+    assert any("clusters" in b for b in out["blockers"])
+
+
+def ticking_peers(api):
+    """Every peer list read reports a newer session status time, like a live gateway would."""
+    api.get("/api/v2/Site/").respond(json=sites())
+    api.get("/api/v2/groups").respond(json=GROUPS)
+    tick = iter(range(10_000))
+
+    def listing(request):
+        row = peer(status_updated_at=f"2026-12-26T10:{next(tick) % 60:02d}:00Z")
+        return httpx.Response(200, json={"result": {"count": 1, "rows": [row]}})
+
+    api.get("/api/v3/Bgp/").mock(side_effect=listing)
+
+
+@pytest.mark.parametrize("mode", ["legacy", None])
+async def test_bgp_update_prompt_is_stable_while_the_session_status_moves(settings, api, transport, mode):
+    ticking_peers(api)
+    put = api.put("/api/v3/Bgp/config").respond(json={"message": "ok"})
+    other_writes(api)
+    ask = prompt()
+    kw = {"mode": mode} if mode else {}
+    args = {"cluster_id": 7, "bgp_id": "peer-a", "changes": {"hold_time": 90}}
+    out = (
+        await run(settings, transport, "ztb_update_bgp_peer", args, elicitation=ask, **kw)
+    ).structured_content
+    assert put.call_count == 1 and len(ask.messages) == 1, out
+    assert "status_updated_at" not in ask.messages[0]
+
+
+async def test_create_network_blocks_a_range_containing_an_existing_network(settings, api, transport):
+    # ZTB's ip-range-validation is only verified for ranges equal to or inside an existing one.
+    network_routes(api, [lan(ip_range="10.0.40.0", subnet="24")], overlap=False)
+    others = other_writes(api)
+    args = {**NEW_NET, "network": "10.0.0.0/16", "default_gateway": "10.0.0.1"}
+    out = (await run(settings, transport, "ztb_create_network", args)).structured_content
+    assert out["phase"] == "blocked" and not others.called
+    assert any("overlaps network 'lan-1'" in b for b in out["blockers"])
+
+
+async def test_update_network_refuses_a_name_another_network_uses(settings, api, transport):
+    other = lan("eeeeeeee-0000-0000-0000-000000000009", name="lan-2", tag="41", ip_range="10.0.41.0")
+    network_routes(api, [lan(), other])
+    api.get(f"/api/v2/Network/get/{NET_ID}").respond(json={"result": stored()})
+    others = other_writes(api)
+    args = {"network_id": NET_ID, "changes": {"name": "LAN-2"}}
+    out = (await run(settings, transport, "ztb_update_network", args)).structured_content
+    assert out["phase"] == "blocked" and not others.called
+    assert any("another network named" in b for b in out["blockers"])
+
+
+async def test_delete_network_plan_id_ignores_devices_coming_and_going(settings, api, transport):
+    network_routes(api, [lan()])
+    api.get(f"/api/v2/Network/get/{NET_ID}").respond(json={"result": stored()})
+    api.get("/api/v3/Staticroute/").respond(json={"result": {"count": 0, "rows": []}})
+    counts = api.get(f"/api/v2/Network/assignments/{NET_ID}").respond(json={"result": {"count": 3}})
+    delete = api.delete(f"/api/v2/Network/delete/{NET_ID}").respond(json={"message": "ok"})
+    api.get(f"/api/v2/Network/get/{NET_ID}").mock(
+        side_effect=lambda r: (
+            httpx.Response(404, json={}) if delete.called else httpx.Response(200, json={"result": stored()})
+        )
+    )
+    dry = (
+        await run(settings, transport, "ztb_delete_network", {"network_id": NET_ID, "dry_run": True})
+    ).structured_content
+    counts.respond(json={"result": {"count": 4}})
+    args = {"network_id": NET_ID, "expected_plan_id": dry["plan_id"]}
+    out = (
+        await run(settings, transport, "ztb_delete_network", args, elicitation=prompt())
+    ).structured_content
+    assert delete.call_count == 1 and out["observed"] == {"assigned_devices": 4}, out

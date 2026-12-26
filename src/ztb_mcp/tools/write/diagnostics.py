@@ -59,9 +59,11 @@ async def _plan_speed_test(ctx: Context, gateway_id: str, interface_name: str) -
         "interface": interface_name,
         "interface_type": iface.get("interface_type"),
         "operational_state": iface.get("operational_state"),
-        "tests_last_24h": used,
-        "last_test_at": ((speed or {}).get("last") or {}).get("at"),
     }
+    last_at = ((speed or {}).get("last") or {}).get("at")
+    # The 24 h count drifts as tests age out of the window, so it is only `observed` (shown in the
+    # result, never in the prompt or the plan_id). A new test (last_at) does count as drift.
+    identity = {**current, "last_test_at": last_at, "limit_reached": used >= DAILY_LIMIT}
     return Plan(
         tool="ztb_run_speed_test",
         action=f"run an ISP speed test on {interface_name} of gateway {gateway_id}",
@@ -69,13 +71,15 @@ async def _plan_speed_test(ctx: Context, gateway_id: str, interface_name: str) -
         path="/api/v3/Gateway/trigger-speed-test",
         body={"gateway_id": gateway_id, "interface_id": iface.get("id")},
         current=current,
-        identity=current,
+        identity=identity,
+        observed={"tests_last_24h": used, "last_test_at": last_at},
         targets=[f"{gateway_id}/{interface_name}"],
         tenant_ref=await tenant_of(ctx),
         blockers=tuple(blockers),
         warnings=(
             "the test saturates the WAN link while it runs: users at the site may notice slow traffic",
-            f"ZTB allows {DAILY_LIMIT} tests per day per interface; {used} ran in the last 24 h",
+            f"ZTB allows {DAILY_LIMIT} tests per day per interface (only completed tests are counted "
+            "here: see observed.tests_last_24h)",
         ),
         safe_to_repeat=False,
         verify_with={

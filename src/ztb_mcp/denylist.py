@@ -40,6 +40,7 @@ _BY_METHOD: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
         ("PUT", r"^/api/v3/settings/?$"),  # tenant-wide settings, carries API tokens and passwords
         ("PUT", r"^/api/v2/group-membership/?$"),
         ("POST", r"/vrrp/vrrpstatus"),  # gateways report their VRRP state here
+        ("POST", r"^/api/v3/Bgp/bgpstatus/?$"),  # gateways report their BGP state here (deprecated)
         ("DELETE", r"^/api/v3/templates/[^/]+/policies/?$"),  # every listed policy of a template
         ("PUT", r"^/api/v2/integrations/global/private-dns-servers/?$"),  # tenant-wide DNS
         ("DELETE", r"^/api/v3/Bgp/[^/]+/?$"),  # deprecated peer delete (HTTP 500); use Bgp/config

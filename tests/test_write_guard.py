@@ -480,6 +480,7 @@ async def test_scope_checks(settings, api):
         ("GET", "/api/v2/ClusterGateway/get"),
         ("GET", "/api/v3/pub/tenants"),
         ("POST", "/api/v3/Bgp/bgpstatusall"),
+        ("POST", "/api/v3/Bgp/bgpstatus"),  # gateways report BGP state (deprecated)
         ("POST", "/api/v3/vrrp/vrrpstatus"),
         ("PUT", "/api/v2/Gateway/updateVrrpState/1"),
         ("POST", "/api/v2/cluster/ipsec-status"),

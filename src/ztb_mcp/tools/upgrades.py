@@ -479,7 +479,8 @@ def register(mcp: MCPServer) -> None:
         """Infer a cluster's upgrade state (ZTB has no upgrade job or status API). phase is
         verified only when every member runs the target, is green and operational and polled
         within 10 minutes; in_progress when a member is asked to move to the target and some aren't
-        there yet; failed when a member reports an error or a failed image while a target is set;
+        there yet; failed when a member reports a failed image or download while a target is set
+        (gateway error text is shown as evidence only);
         otherwise unknown. Without target_version the members' pending version is used."""
         found = await cluster_members(ctx, cluster_id)
         members = found["members"]
@@ -505,24 +506,26 @@ def register(mcp: MCPServer) -> None:
             asked = [
                 m for m in members if target in (m.get("desired_version"), m.get("cluster_desired_version"))
             ]
-            erroring = [m for m in members if m.get("error") or image_failed(m)]
+            # Only a failed image or download means failed: gateways' `error` text is free text that
+            # is often set in normal operation, so it is evidence, not a verdict.
+            failing = [m for m in members if image_failed(m)]
+            erroring = [m for m in members if m.get("error")]
             if len(at_target) == len(members) and healthy and found["complete"]:
                 phase = "verified"
-            elif (asked or pending) and erroring:
+            elif (asked or pending) and failing:
                 phase = "failed"
-                reasons.append(f"{len(erroring)} member(s) report an error or a failed image")
+                reasons.append(f"{len(failing)} member(s) report a failed image or download")
             elif asked and len(at_target) < len(members):
                 phase = "in_progress"
                 reasons.append(f"{len(at_target)} of {len(members)} member(s) run {target}")
+            elif len(at_target) == len(members):
+                reasons.append("every member runs the target, but not all are green, operational and fresh")
             else:
-                if len(at_target) == len(members):
-                    reasons.append(
-                        "every member runs the target, but not all are green, operational and fresh"
-                    )
-                else:
-                    reasons.append(
-                        f"{len(at_target)} of {len(members)} member(s) run {target}; none is asked to move"
-                    )
+                reasons.append(
+                    f"{len(at_target)} of {len(members)} member(s) run {target}; none is asked to move"
+                )
+            if erroring and phase != "verified":
+                reasons.append(f"{len(erroring)} member(s) report error text (see members[].error)")
         members_out = []
         for m in members:
             entry = member_view(m)
