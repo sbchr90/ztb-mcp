@@ -35,8 +35,9 @@ testpaths = ["tests"]
 markers = [
     "live: hits the real ZTB tenant (needs ZTB_API_URL and ZTB_API_KEY)",
     "docker: runs the ztb-mcp:test image (build it first with docker build -t ztb-mcp:test .)",
+    "live_write: changes a lab site on the real tenant (needs ZTB_LAB_SITE_ID); run only when approved",
 ]
-addopts = "-m 'not live and not docker'"
+addopts = "-m 'not live and not docker and not live_write'"
 
 [tool.ruff]
 line-length = 110
