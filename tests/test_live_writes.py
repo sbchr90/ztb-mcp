@@ -5,9 +5,15 @@
 Deselected by default, and it refuses to run without ZTB_LAB_SITE_ID. It changes only:
 - objects it creates itself, named `ztb-mcp-test-<random>` (one network group, one policy at the
   bottom of the lab site's user policies), deleted again in `finally`;
-- the NTP server list of the lab site's first cluster, restored in `finally`.
-Nothing else is created, changed or deleted. The confirmation prompts are answered "yes" by this
-test's own elicitation callback, so the full confirmation path runs (no --write-confirmation client).
+- the NTP server list of the lab site's first cluster, restored in `finally`;
+- on that cluster: one static route (description `ztb-mcp-test-<random>`, to the documentation range
+  203.0.113.0/24), one LAN network named `ztb-mcp-test-<3 hex>` (a free VLAN in 3900-3999 and a
+  free 10.254.x.0/24, both found with dry runs) and, if the site has only this cluster, one BGP peer
+  with a neighbor inside that network and private AS numbers (tracked by the bgp_id the tool
+  returns). Each is deleted again in `finally`.
+Nothing else is created, changed or deleted. HA switchover, upgrades and speed tests are never run.
+The confirmation prompts are answered "yes" by this test's own elicitation callback, so the full
+confirmation path runs (no --write-confirmation client).
 """
 
 import os
@@ -95,7 +101,7 @@ def changed_fields(before: dict[str, Any], after: dict[str, Any], exclude: Any) 
 
 async def test_lab_writes(lab):
     settings, site_id = lab
-    server = build_server(settings, write_tools=resolve("groups,policies,configuration"))
+    server = build_server(settings, write_tools=resolve("groups,policies,configuration,routing"))
     async with Client(server, elicitation_callback=_yes) as client:
 
         async def call(name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -110,6 +116,11 @@ async def test_lab_writes(lab):
         assert clusters, "the lab site has no cluster"
         await _ntp_change_and_restore(call, clusters[0]["cluster_id"])
         await _group_and_policy(call, site_id)
+        lans = await _lab_lans(call, site_id, clusters[0]["cluster_id"])
+        await _static_route(call, site_id, lans[0])
+        await _network_and_bgp(
+            call, site_id, clusters[0]["cluster_id"], lans[0], single_cluster=len(clusters) == 1
+        )
 
 
 async def _ntp_change_and_restore(call, cluster_id: int) -> None:
@@ -190,4 +201,147 @@ async def _group_and_policy(call, site_id: str) -> None:
             group_name = str(group.get("name") or group.get("display_name") or "")
             assert group_name.startswith(PREFIX), "refusing to delete a group this test didn't create"
             gone = await call("ztb_delete_group", {"group_id": group_id})
+            assert gone["phase"] == "verified", gone
+
+
+ROUTE_DESTINATION = "203.0.113.0/24"  # RFC 5737 documentation range
+LAB_VLANS = range(3900, 4000)
+LAB_THIRD_OCTETS = range(0, 50)
+PRIVATE_ASNS = (64512, 64513)
+
+
+async def _lab_lans(call, site_id: str, cluster_id: int) -> list[dict[str, Any]]:
+    listing = await call("ztb_list_networks", {"site_id": site_id, "cluster_id": cluster_id, "limit": 200})
+    lans = [
+        n
+        for n in listing["items"]
+        if n.get("zone") not in (None, "WAN Zone", "HA Zone", "HA Data Zone") and n.get("interface")
+    ]
+    assert lans, "the lab cluster has no LAN network to take an interface and zone from"
+    return lans
+
+
+def _host(network: dict[str, Any], offset: int) -> str:
+    import ipaddress
+
+    net = ipaddress.ip_network(f"{network['ip_range']}/{network['prefix_length']}", strict=False)
+    return str(net.network_address + offset)
+
+
+async def _static_route(call, site_id: str, lan: dict[str, Any]) -> None:
+    tag = PREFIX + uuid.uuid4().hex[:8]
+    interface = str(lan["interface"]).split(",")[0]
+    route_id = None
+    try:
+        created = await call(
+            "ztb_create_static_route",
+            {
+                "site_id": site_id,
+                "subnet": ROUTE_DESTINATION,
+                "nexthop": _host(lan, 250),
+                "interface": interface,
+                "enabled": False,
+                "description": tag,
+            },
+        )
+        route_id = (created.get("created_ids") or [None])[0]
+        assert created["phase"] == "verified" and route_id, created
+        updated = await call(
+            "ztb_update_static_route",
+            {"site_id": site_id, "route_id": route_id, "changes": {"metric": 7, "description": tag + "-u"}},
+        )
+        assert updated["phase"] == "verified", updated
+    finally:
+        listing = await call("ztb_list_static_routes", {"site_id": site_id, "limit": 200})
+        mine = [r for r in listing["items"] if str(r.get("description", "")).startswith(tag)]
+        if route_id is None and len(mine) == 1:
+            route_id = mine[0]["id"]
+        if route_id is not None:
+            assert any(r["id"] == route_id for r in mine), (
+                "refusing to delete a route this test didn't create"
+            )
+            gone = await call("ztb_delete_static_route", {"site_id": site_id, "route_id": route_id})
+            assert gone["phase"] == "verified", gone
+
+
+async def _free_network(call, cluster_id: int, lan: dict[str, Any], name: str) -> dict[str, Any]:
+    """Arguments for a network that ZTB's own validation reports as free (found with dry runs)."""
+    for vlan, octet in zip(LAB_VLANS, LAB_THIRD_OCTETS, strict=False):
+        args = {
+            "cluster_id": cluster_id,
+            "name": name,
+            "vlan_id": vlan,
+            "interface": str(lan["interface"]).split(",")[0],
+            "network": f"10.254.{octet}.0/24",
+            "default_gateway": f"10.254.{octet}.1",
+            "zone": lan["zone"],
+        }
+        preview = await call("ztb_create_network", {**args, "dry_run": True})
+        if preview["phase"] == "preview":
+            return args
+    pytest.fail("no free VLAN and 10.254.x.0/24 range found for the lab network")
+
+
+async def _network_and_bgp(
+    call, site_id: str, cluster_id: int, lan: dict[str, Any], *, single_cluster: bool
+) -> None:
+    name = PREFIX + uuid.uuid4().hex[:3]  # network names are at most 16 characters
+    network_id = None
+    try:
+        args = await _free_network(call, cluster_id, lan, name)
+        created = await call("ztb_create_network", args)
+        network_id = (created.get("created_ids") or [None])[0]
+        assert created["phase"] == "verified" and network_id, created
+        if single_cluster:
+            await _bgp_peer(call, cluster_id, args["network"])
+        updated = await call(
+            "ztb_update_network", {"network_id": network_id, "changes": {"display_name": name + " u"}}
+        )
+        assert updated["phase"] == "verified", updated
+    finally:
+        if network_id is None:
+            listing = await call(
+                "ztb_list_networks", {"site_id": site_id, "cluster_id": cluster_id, "limit": 200}
+            )
+            network_id = next((n["id"] for n in listing["items"] if n.get("name") == name), None)
+        if network_id is not None:
+            current = await call("ztb_get_network", {"network_id": network_id})
+            assert str(current.get("name")).startswith(PREFIX[:11]), (
+                "refusing to delete a network it didn't create"
+            )
+            gone = await call("ztb_delete_network", {"network_id": network_id})
+            assert gone["phase"] == "verified", gone
+
+
+async def _bgp_peer(call, cluster_id: int, network: str) -> None:
+    import ipaddress
+
+    neighbor = str(ipaddress.ip_network(network).network_address + 10)
+    bgp_id = None
+    try:
+        created = await call(
+            "ztb_create_bgp_peer",
+            {
+                "cluster_id": cluster_id,
+                "neighbor_ip": neighbor,
+                "neighbor_asn": PRIVATE_ASNS[1],
+                "local_asn": PRIVATE_ASNS[0],
+                "enabled": False,
+            },
+        )
+        bgp_id = (created.get("created_ids") or [None])[0]
+        assert created["phase"] == "verified" and bgp_id, created
+        before = await call("ztb_get_bgp_peer", {"cluster_id": cluster_id, "bgp_id": bgp_id})
+        updated = await call(
+            "ztb_update_bgp_peer", {"cluster_id": cluster_id, "bgp_id": bgp_id, "changes": {"hold_time": 90}}
+        )
+        assert updated["phase"] == "verified", updated
+        assert updated["evidence"]["authentication_preserved"] is True, updated["evidence"]
+        after = await call("ztb_get_bgp_peer", {"cluster_id": cluster_id, "bgp_id": bgp_id})
+        assert after["hold_time"] == 90
+        for key in ("authentication_configured", "route_filter_enabled", "route_filter"):
+            assert after.get(key) == before.get(key), key
+    finally:
+        if bgp_id is not None:  # only the peer this test created (the lab cluster has others)
+            gone = await call("ztb_delete_bgp_peer", {"cluster_id": cluster_id, "bgp_id": bgp_id})
             assert gone["phase"] == "verified", gone

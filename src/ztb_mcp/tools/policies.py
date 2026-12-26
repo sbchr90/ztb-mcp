@@ -196,6 +196,55 @@ async def resolve_group_names(ctx: Context, rules: list[dict[str, Any]]) -> Grou
     return out
 
 
+async def names_for_group_ids(ctx: Context, ids: set[int]) -> GroupNames:
+    """Names for plain group IDs (e.g. a BGP route filter's network groups), resolved like rules'."""
+    return await resolve_group_names(ctx, [{"src_group_id": gid} for gid in sorted(ids)])
+
+
+async def groups_by_id(ctx: Context, ids: set[int]) -> tuple[dict[int, dict[str, Any]], bool, str | None]:
+    """(group rows by ID, complete, reason) from every page of /api/v2/groups, stopping once all
+    are found. Rows carry type, owner and member_attributes."""
+    if not ids:
+        return {}, True, None
+
+    def found_all(rows: list[Any]) -> bool:
+        return ids <= {r.get("group_id") for r in rows if isinstance(r, dict)}
+
+    fetched = await fetch_all(
+        ctx,
+        "/api/v2/groups",
+        key="group_id",
+        size_key="size",
+        size=GROUP_PAGE_SIZE,
+        max_pages=MAX_GROUP_PAGES,
+        until=found_all,
+    )
+    rows = {r["group_id"]: r for r in fetched.rows if isinstance(r, dict) and r.get("group_id") in ids}
+    complete = fetched.complete or found_all(fetched.rows)
+    return rows, complete, None if complete else fetched.reason
+
+
+def rules_in_order(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Every rule of a site's flat policy list in evaluation order: policies in list order (user,
+    global, system), rules by sequence_number. Each rule gets its policy's name and type."""
+    out = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        policy = entry.get("policy") or {}
+        for rule in _rules_in_order(entry):
+            if isinstance(rule, dict):
+                out.append(
+                    {
+                        **rule,
+                        "policy_id": rule.get("policy_id", policy.get("policy_id")),
+                        "policy_name": policy.get("name"),
+                        "policy_type": policy.get("type"),
+                    }
+                )
+    return out
+
+
 async def _lookup_group(ctx: Context, gid: int) -> tuple[str | None, str | None]:
     """(name, error) of one group; a 404 is (None, None): the group doesn't exist."""
     try:

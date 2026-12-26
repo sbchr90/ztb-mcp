@@ -255,3 +255,112 @@ async def test_tunnel_status_reports_a_failing_cluster_section(api, call):
     assert out["availability"] == {"dtls": "empty", "ipsec_cluster_7": "unavailable", "ipsec_cluster_8": "ok"}
     assert out["ipsec"][0] == {"cluster_id": 7, "tunnels": [], "availability": "unavailable"}
     assert out["ipsec"][1]["tunnels"] == [{"child_sa_status": "Established"}]
+
+
+# ---- static routes and BGP peers ---------------------------------------------------------------
+
+ROUTE_ID = "bbbbbbbb-0000-0000-0000-000000000001"
+PSK = "plaintext-bgp-secret-1"
+
+
+def _route(route_id=ROUTE_ID, cluster_id=7, **extra):
+    return {
+        "id": route_id,
+        "static_route_id": "",
+        "cluster_id": cluster_id,
+        "site_id": SITE_ID,
+        "site_name": "",
+        "subnet": "10.0.50.0/24",
+        "nexthop": "10.0.40.254",
+        "nexthop_type": "ip",
+        "interface": "ge2",
+        "metrics": 1,
+        "enabled": True,
+        "share_over_rt": False,
+        "enable_nexthop_per_gateway": False,
+        "nexthop_per_gateway": None,
+        "description": "to lab",
+        **extra,
+    }
+
+
+def _peer(bgp_id="peer-a", cluster_id=7, psk=PSK, **extra):
+    return {
+        "bgp_id": bgp_id,
+        "id": f"{bgp_id}-{cluster_id}",
+        "cluster_id": cluster_id,
+        "site_id": SITE_ID,
+        "site_name": "",
+        "neigh_router_id": "10.0.40.2",
+        "neigh_as_number": 65010,
+        "local_as_number": 65001,
+        "local_router_id": "10.0.40.1",
+        "router_id": "10.0.40.1",
+        "ebgp_multihop": 1,
+        "hold_time": 180,
+        "graceful_restart_enabled": False,
+        "graceful_restart_time": 120,
+        "enabled": True,
+        "share_over_rt": False,
+        "route_filter_enabled": False,
+        "psk": psk,
+        "status": "red",
+        **extra,
+    }
+
+
+async def test_list_static_routes_sends_site_and_zero_based_page(api, call):
+    route = api.get("/api/v3/Staticroute/").respond(json={"result": {"count": 1, "rows": [_route()]}})
+    out = (await call("ztb_list_static_routes", {"site_id": SITE_ID})).structured_content
+    assert query(route) == {"siteId": SITE_ID, "page": "0", "limit": "50"}
+    (item,) = out["items"]
+    assert item["id"] == ROUTE_ID and item["metrics"] == 1 and item["enabled"] is True
+    assert "static_route_id" not in item and "site_name" not in item
+
+
+async def test_list_static_routes_by_cluster_filters_locally(api, call):
+    rows = [_route(f"r-{i}", cluster_id=7 if i < 2 else 8) for i in range(3)]
+    route = api.get("/api/v3/Staticroute/").mock(side_effect=_paged([rows]))
+    out = (await call("ztb_list_static_routes", {"site_id": SITE_ID, "cluster_id": 8})).structured_content
+    assert "cluster_id" not in query(route)
+    assert [r["id"] for r in out["items"]] == ["r-2"] and out["count"] == 1
+
+
+async def test_bgp_peers_never_return_the_password(api, call):
+    rows = [
+        _peer(
+            route_filter_enabled=True,
+            route_filter={"import": [{"network_object_group": 41, "action": "include"}]},
+        ),
+        _peer(bgp_id="", psk=""),
+    ]
+    api.get("/api/v3/Bgp/").mock(side_effect=_paged([rows]))
+    api.get("/api/v3/Bgp/bgpstatus/7").respond(json={"cluster_id": "7", "status": "Established"})
+    api.get("/api/v2/groups").respond(json={"result": [{"group_id": 41, "name": "lab-prefixes"}]})
+    result = await call("ztb_list_bgp_peers", {"cluster_id": 7})
+    assert not result.is_error, result.content
+    text = result.content[0].text
+    assert PSK not in text and "psk" not in text and "password" not in text
+    out = result.structured_content
+    first, second = out["peers"]
+    assert first["authentication_configured"] is True and first["addressable"] is True
+    assert first["route_filter"]["import"][0]["group_name"] == "lab-prefixes"
+    assert (
+        second["bgp_id"] == ""
+        and second["addressable"] is False
+        and second["authentication_configured"] is False
+    )
+    assert out["session_status"] == {"configured": True, "status": "Established", "state": "up"}
+
+
+async def test_get_bgp_peer_by_bgp_id_or_peer_id(api, call):
+    api.get("/api/v3/Bgp/").mock(side_effect=_paged([[_peer(), _peer(bgp_id="", psk="")]]))
+    api.get("/api/v3/Bgp/bgpstatus/7").respond(400, json={"message": "No bgp config found"})
+    out = (await call("ztb_get_bgp_peer", {"cluster_id": 7, "bgp_id": "peer-a"})).structured_content
+    assert out["id"] == "peer-a-7" and out["session_status"] == {"configured": False}
+    empty = (await call("ztb_get_bgp_peer", {"cluster_id": 7, "peer_id": "-7"})).structured_content
+    assert empty["addressable"] is False
+    missing = await call("ztb_get_bgp_peer", {"cluster_id": 7, "bgp_id": "nope"})
+    assert missing.is_error and "ztb_list_bgp_peers" in missing.content[0].text
+    both = await call("ztb_get_bgp_peer", {"cluster_id": 7, "bgp_id": "peer-a", "peer_id": "peer-a-7"})
+    assert both.is_error

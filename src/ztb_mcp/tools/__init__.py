@@ -7,14 +7,30 @@ from . import (
     connection,
     devices,
     gateways,
+    health,
+    networks,
     policies,
     recommendations,
     routing,
     sites,
     telemetry,
+    upgrades,
 )
 
-MODULES = [connection, sites, gateways, routing, telemetry, alarms, devices, policies, recommendations]
+MODULES = [
+    connection,
+    sites,
+    gateways,
+    networks,
+    routing,
+    upgrades,
+    health,
+    telemetry,
+    alarms,
+    devices,
+    policies,
+    recommendations,
+]
 
 
 def register_all(mcp: MCPServer) -> None:

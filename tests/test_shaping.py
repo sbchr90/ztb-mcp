@@ -40,3 +40,16 @@ def test_list_result_paging():
     out = list_result(body, fields=("id",), page=2, limit=2)
     assert out == {"items": [{"id": 0}, {"id": 1}], "count": 5, "page": 2, "limit": 2, "has_more": True}
     assert list_result(body, fields=("id",), page=3, limit=2)["has_more"] is False
+
+
+def test_redact_drops_image_and_download_urls_but_keeps_other_url_fields():
+    gateway = {
+        "sw_image_status": {"images": [{"version": "1.2.3", "url": "https://dl.example/x?sig=abc"}]},
+        "cluster_info": {"image_url": "https://dl.example/y?sig=def", "download_url": "https://z"},
+        "if_stats": {"server_url": "speedtest.example.net"},
+    }
+    assert redact(gateway) == {
+        "sw_image_status": {"images": [{"version": "1.2.3"}]},
+        "cluster_info": {},
+        "if_stats": {"server_url": "speedtest.example.net"},
+    }

@@ -29,9 +29,16 @@ _HOSTNAME = re.compile(r"^(?=.{1,253}$)(?!-)[A-Za-z0-9-]{1,63}(?<!-)(\.(?!-)[A-Z
 _MAC = re.compile(r"^([0-9a-f]{2}[:-]){5}[0-9a-f]{2}$", re.IGNORECASE)
 
 
-def readback(phase: str, *, results: list[dict[str, Any]] | None = None, **evidence: Any) -> Verification:
+def readback(
+    phase: str,
+    *,
+    results: list[dict[str, Any]] | None = None,
+    created_ids: list[Any] | None = None,
+    **evidence: Any,
+) -> Verification:
     """A read-back result. `persisted` is true only when the fresh read shows the requested state
-    (None when it could not tell); whether the gateways run the change is never observable."""
+    (None when it could not tell); whether the gateways run the change is never observable.
+    `created_ids` names the objects a create made (the result's `created_ids`)."""
     persisted: bool | None
     if phase == "verified":
         persisted = True
@@ -43,6 +50,7 @@ def readback(phase: str, *, results: list[dict[str, Any]] | None = None, **evide
         phase,  # type: ignore[arg-type]
         {"persisted": persisted, "deployment": DEPLOYMENT, **evidence},
         results,
+        created_ids,
     )
 
 

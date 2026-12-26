@@ -1,5 +1,11 @@
-"""Gateway, cluster and appliance inventory tools."""
+"""Gateway, cluster and appliance inventory tools.
 
+Interface speed tests (live-verified shape): a WAN interface that ran one has `if_stats`
+`download_speed`, `upload_speed` and `server_url` of the last test, and `isp_speedtest_history`, a
+dict keyed by ISO timestamp. `isp_speedtest_pending_at` was never seen; absent means none pending.
+"""
+
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
 
 from mcp.server.mcpserver import Context, MCPServer
@@ -77,6 +83,37 @@ APPLIANCE_FIELDS = (
 GATEWAY_HINT = "Use ztb_list_gateways to find valid gateway IDs and names"
 
 GatewayType = Literal["isolation", "access", "application", "service_edge"]
+
+
+SPEED_TEST_WINDOW = timedelta(hours=24)
+
+
+def _parse_time(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        when = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return when if when.tzinfo else when.replace(tzinfo=UTC)
+
+
+def speed_test_info(iface: dict[str, Any], now: datetime | None = None) -> dict[str, Any] | None:
+    """{last: {download_speed, upload_speed, server_url, at}, tests_last_24h, pending_at} of an
+    interface, or None if it has no speed test data. `at` is the newest history entry's time."""
+    stats = iface.get("if_stats") if isinstance(iface.get("if_stats"), dict) else {}
+    history = stats.get("isp_speedtest_history")
+    history = history if isinstance(history, dict) else {}
+    pending = stats.get("isp_speedtest_pending_at") or iface.get("isp_speedtest_pending_at") or None
+    last = {k: stats[k] for k in ("download_speed", "upload_speed", "server_url") if k in stats}
+    if not (history or last or pending):
+        return None
+    now = now or datetime.now(UTC)
+    times = [(t, key) for key in history if (t := _parse_time(key)) is not None]
+    if times:
+        last["at"] = max(times)[1]
+    recent = sum(1 for t, _ in times if now - t <= SPEED_TEST_WINDOW)
+    return {"last": last or None, "tests_last_24h": recent, "pending_at": pending}
 
 
 def _site_of(sites: dict[int, dict[str, Any]], gateway: dict[str, Any]) -> dict[str, Any]:
@@ -174,8 +211,9 @@ def register(mcp: MCPServer) -> None:
             ),
         ] = None,
     ) -> dict[str, Any]:
-        """List a gateway's network interfaces with type (wan/lan/ha/...), admin and operational
-        state (up/down), IP, MAC, speed and byte counters."""
+        """List a gateway's network interfaces with ID, type (wan/lan/ha/...), admin and operational
+        state (up/down), IP, MAC, speed and byte counters, and for WAN interfaces the last ISP
+        speed test (speed_test: last result, tests in the last 24 h, pending)."""
         body = await api_get(ctx, "/api/v2/Gateway/interfaces", {"gatewayId": gateway_id}, hint=GATEWAY_HINT)
         gateways = body if isinstance(body, list) else []
         interfaces = []
@@ -188,6 +226,11 @@ def register(mcp: MCPServer) -> None:
                 for key in ("rx_bytes", "tx_bytes"):
                     if key in stats:
                         item[key] = stats[key]
+                if iface.get("id"):
+                    item["id"] = iface["id"]
+                speed = speed_test_info(iface)
+                if speed is not None:
+                    item["speed_test"] = redact(speed)
                 interfaces.append(compact(item))
         name = gateways[0].get("gateway_name") if gateways else None
         return {

@@ -495,6 +495,18 @@ async def test_scope_checks(settings, api):
         ("DELETE", "/api/v2/group-policies/name/allow-web"),
         ("DELETE", "/api/v3/templates/tpl-1/policies"),
         ("PUT", "/api/v2/integrations/global/private-dns-servers"),
+        ("DELETE", "/api/v3/Bgp/peer-1"),  # deprecated (HTTP 500)
+        ("DELETE", "/api/v3/Bgp/peer-1/"),
+        ("POST", "/api/v2/cluster/restore"),
+        ("POST", "/api/v2/Gateway/upgrade"),
+        ("POST", "/api/v2/cluster/download"),
+        ("POST", "/api/v2/Gateway/sw_image_update/id/gw-1"),
+        ("POST", "/api/v3/vrrp/initiateFailOpen/7"),
+        ("PATCH", "/api/v2/Network/enforcement"),
+        ("POST", "/api/v2/Network/state-transition/next/net-1"),
+        ("POST", "/api/v2/Network/state-transition/cancel/net-1"),
+        ("DELETE", "/api/v3/Ospf/config/7"),
+        ("POST", "/api/v3/access/importexport/upload/staticroutes"),
     ],
 )
 def test_denylisted_requests(method, path):
@@ -521,6 +533,17 @@ def test_denylisted_requests(method, path):
         ("PUT", "/api/v2/Network/update/net-1"),
         ("POST", "/api/v2/Network/reserveIPByNetwork/net-1"),
         ("PUT", "/api/v3/pbr/interface-monitoring"),
+        ("POST", "/api/v3/Staticroute/config"),
+        ("PUT", "/api/v3/Staticroute/config"),
+        ("DELETE", "/api/v3/Staticroute/11111111-2222-3333-4444-555555555555"),
+        ("POST", "/api/v3/Bgp/config"),
+        ("PUT", "/api/v3/Bgp/config"),
+        ("DELETE", "/api/v3/Bgp/config/7"),
+        ("POST", "/api/v2/Network/"),
+        ("DELETE", "/api/v2/Network/delete/net-1"),
+        ("POST", "/api/v2/cluster/upgrade"),
+        ("POST", "/api/v2/cluster/initiateSwitchover"),
+        ("POST", "/api/v3/Gateway/trigger-speed-test"),
     ],
 )
 def test_allowed_requests(method, path):

@@ -6,6 +6,9 @@ Kept outside `tools/write/` so the static test that scans write modules for forb
 - Mass or "all" endpoints: they act on every object at once, so one mistake has no bound.
 - Credential-producing, identity and tenant-wide settings endpoints.
 - Machine-to-machine endpoints the gateways or other services call, never an admin.
+- Operations with undocumented or unrecoverable semantics: per-gateway upgrades (they need HA
+  sequencing), image download/stage/activate, version restore, fail-open, network enforcement and
+  isolation state transitions, cluster-wide OSPF delete, and CSV imports.
 """
 
 from __future__ import annotations
@@ -20,7 +23,9 @@ _ANY_METHOD = re.compile(
     r"|bulkAcknowledgeAll|bulkIgnoreAll|delete/all|removeunusedgroups|/group-policies/import"
     r"|clearhitcount|/secure-dns|/ClusterGateway/|/api/v3/pub/|bgpstatusall|updateVrrpState"
     r"|/cluster/ipsec-status|execute-cmd|troubleshoot/publish|bulk-update-tenants-releases"
-    r"|/gwimages/|reset-kibana-credentials|/nsg/secrets|devices/bulk-update|isp-speed-test|cmd-response",
+    r"|/gwimages/|reset-kibana-credentials|/nsg/secrets|devices/bulk-update|isp-speed-test|cmd-response"
+    r"|/api/v2/cluster/restore|/api/v2/cluster/download|/api/v2/Gateway/upgrade|sw_image_update"
+    r"|initiateFailOpen|/Network/state-transition/|/importexport/upload/",
     re.IGNORECASE,
 )
 # (method, path pattern): the same path may be fine with another method or with an ID.
@@ -37,6 +42,9 @@ _BY_METHOD: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
         ("POST", r"/vrrp/vrrpstatus"),  # gateways report their VRRP state here
         ("DELETE", r"^/api/v3/templates/[^/]+/policies/?$"),  # every listed policy of a template
         ("PUT", r"^/api/v2/integrations/global/private-dns-servers/?$"),  # tenant-wide DNS
+        ("DELETE", r"^/api/v3/Bgp/[^/]+/?$"),  # deprecated peer delete (HTTP 500); use Bgp/config
+        ("PATCH", r"^/api/v2/Network/enforcement"),  # turns enforcement off or on for networks
+        ("DELETE", r"^/api/v3/Ospf/config/"),  # every OSPF setting of a cluster
     )
 )
 # Writes addressed by name: names aren't unique identifiers (ZTB answers them inconsistently), so

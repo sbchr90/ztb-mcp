@@ -49,6 +49,11 @@ async def test_every_tool_against_tenant(live_settings):
         await call("ztb_get_site", {"site_name": site["name"]})
         await call("ztb_list_site_sublocations", {"site_id": site["id"]})
         await call("ztb_get_tunnel_status", {"site_id": site["id"]})
+        await call("ztb_get_site_health_report", {"site_id": site["id"]})
+        networks = (await call("ztb_list_networks", {"site_id": site["id"], "limit": 5}))["items"]
+        if networks:
+            await call("ztb_get_network", {"network_id": networks[0]["id"]})
+        await call("ztb_list_static_routes", {"site_id": site["id"]})
 
         gateways = (await call("ztb_list_gateways"))["items"]
         await call("ztb_list_gateway_releases")
@@ -60,6 +65,19 @@ async def test_every_tool_against_tenant(live_settings):
             await call("ztb_get_routing_status", {"cluster_id": gw["cluster_id"]})
             await call("ztb_get_ha_status", {"cluster_id": gw["cluster_id"]})
             await call("ztb_get_gateway_metrics", {"gateway_id": gw["gateway_id"]})
+            cid = gw["cluster_id"]
+            peers = (await call("ztb_list_bgp_peers", {"cluster_id": cid}))["peers"]
+            if peers:
+                await call("ztb_get_bgp_peer", {"cluster_id": cid, "peer_id": peers[0]["id"]})
+            options = await call("ztb_get_upgrade_options", {"cluster_id": cid})
+            if options["releases"]:
+                target = options["releases"][0]["version_number"]
+                await call("ztb_check_upgrade_readiness", {"cluster_id": cid, "target_version": target})
+            await call("ztb_get_upgrade_status", {"cluster_id": cid})
+            snap = await call("ztb_get_configuration_snapshot", {"cluster_id": cid})
+            await call(
+                "ztb_get_configuration_diff", {"cluster_id": cid, "baseline_hash": snap["content_hash"]}
+            )
         clusters = [c for c in detail.get("clusters") or [] if c.get("cluster_name")]
         if clusters:
             await call(
@@ -79,6 +97,10 @@ async def test_every_tool_against_tenant(live_settings):
             if devices[0].get("ip_address"):
                 await call("ztb_get_device_attributes", {"device_ip": devices[0]["ip_address"]})
                 await call("ztb_find_groups_for_ip", {"device_ip": devices[0]["ip_address"]})
+                await call(
+                    "ztb_predict_policy_decision",
+                    {"site_id": site["id"], "src_ip": devices[0]["ip_address"], "dst_ip": "10.0.0.1"},
+                )
 
         policies = (await call("ztb_list_group_policies", {"site_id": site["id"]}))["policies"]
         if policies:

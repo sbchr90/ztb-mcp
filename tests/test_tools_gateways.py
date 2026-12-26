@@ -190,3 +190,55 @@ async def test_list_gateways_reads_every_site_page_and_warns_on_conflicts(api, c
     assert first["site_name"] == "branch-1"  # cluster 7 is on the second page of sites
     assert "site_id" not in second  # cluster 1003 is under two sites: left unresolved
     assert any("cluster 1003" in w for w in out["warnings"])
+
+
+async def test_list_interfaces_adds_id_and_speed_test_summary(api, call):
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime.now(UTC)
+    recent, old = (now - timedelta(hours=2)).isoformat(), (now - timedelta(days=3)).isoformat()
+    api.get("/api/v2/Gateway/interfaces").respond(
+        json=[
+            {
+                "gateway_id": GW_ID,
+                "gateway_name": "gw-1",
+                "interfaces": [
+                    {
+                        "id": "iface-wan-1",
+                        "name": "ge1",
+                        "interface_type": "wan",
+                        "operational_state": "up",
+                        "if_stats": {
+                            "rx_bytes": 1,
+                            "download_speed": 912.5,
+                            "upload_speed": 101.2,
+                            "server_url": "speedtest.example.net",
+                            "isp_speedtest_history": {
+                                recent: {"download_speed": 912.5, "upload_speed": 101.2},
+                                old: {"download_speed": 800.0, "upload_speed": 99.0},
+                            },
+                        },
+                    },
+                    {
+                        "id": "iface-lan-1",
+                        "name": "ge2",
+                        "interface_type": "lan",
+                        "if_stats": {"tx_bytes": 2},
+                    },
+                ],
+            }
+        ]
+    )
+    out = (await call("ztb_list_gateway_interfaces", {"gateway_id": GW_ID})).structured_content
+    wan, lan = out["interfaces"]
+    assert wan["id"] == "iface-wan-1" and wan["rx_bytes"] == 1
+    assert wan["speed_test"] == {
+        "last": {
+            "download_speed": 912.5,
+            "upload_speed": 101.2,
+            "server_url": "speedtest.example.net",
+            "at": recent,
+        },
+        "tests_last_24h": 1,
+    }
+    assert lan == {"name": "ge2", "interface_type": "lan", "tx_bytes": 2, "id": "iface-lan-1"}
