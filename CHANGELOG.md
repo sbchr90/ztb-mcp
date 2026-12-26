@@ -7,6 +7,9 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `ztb_update_network` can change a LAN network's default gateway (inside its range) and zone (a LAN zone the site already uses), and widen its range with `prefix_length`. ZTB can't narrow a range again or move the network address, so the confirmation says a widened range can only be undone by re-creating the network. Overlaps with the site's other networks are refused.
+
 ## [0.5.0] - 2026-12-26
 
 ### Added
