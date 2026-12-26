@@ -455,6 +455,12 @@ FORBIDDEN_IN_WRITE_TOOLS = (
     "troubleshoot/publish",
     "bulk-update-tenants-releases",
     "gwimages",
+    # writes by name, bulk template policies, membership sync, tenant-wide DNS
+    "group-policies/name",
+    "group-policies/bulk",
+    "/templates/",
+    "group-membership",
+    "private-dns-servers",
 )
 
 

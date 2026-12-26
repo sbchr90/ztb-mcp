@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from mcp.server.mcpserver import MCPServer
 
-from . import triage
+from . import configuration, groups, policies, triage
 from ._guard import Confirmation, WriteOptions
 
 # The write groups this server is designed around. A group only becomes a valid
@@ -20,7 +20,7 @@ KNOWN_GROUPS = (
     "recovery",
     "diagnostics",
 )
-MODULES = [triage]
+MODULES = [triage, groups, policies, configuration]
 GROUPS: dict[str, tuple[str, ...]] = {m.GROUP: m.TOOLS for m in MODULES if m.TOOLS}
 ALL_TOOLS: frozenset[str] = frozenset(t for tools in GROUPS.values() for t in tools)
 

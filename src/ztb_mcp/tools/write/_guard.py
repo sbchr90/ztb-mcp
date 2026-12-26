@@ -225,6 +225,10 @@ class Plan:
     no_change: bool = False  # the request is already satisfied
     show_body: bool = True  # False for read-modify-write updates: only the diff reaches the LLM
     preview_fields: tuple[str, ...] | None = None  # per-target fields shown in the confirmation
+    # Values that change on their own (hit counts, live telemetry), returned in results as
+    # `observed` but never shown in the confirmation or hashed into the plan_id: a question whose
+    # text changes is asked again, and a counter must not count as drift.
+    observed: Any = None
 
     def body_for(self, *, preview: bool) -> Any:
         return self.finalize(self.body, preview) if self.finalize else self.body
@@ -356,6 +360,7 @@ class WriteResult(TypedDict):
     created_ids: NotRequired[list[Any]]
     evidence: NotRequired[Any]
     verify_with: NotRequired[dict[str, Any]]
+    observed: NotRequired[Any]
 
 
 class Confirm(BaseModel):
@@ -676,6 +681,8 @@ def _result(plan: Plan, status: str, phase: str, operation_id: str, **extra: Any
         out["recovery"] = list(plan.recovery)
     if plan.verify_with:
         out["verify_with"] = plan.verify_with
+    if plan.observed is not None:
+        out["observed"] = clean(plan.observed)
     out.update({k: v for k, v in extra.items() if v is not None})
     return out  # type: ignore[return-value]
 
