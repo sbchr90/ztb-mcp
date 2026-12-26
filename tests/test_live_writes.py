@@ -326,6 +326,7 @@ async def _bgp_peer(call, cluster_id: int, network: str) -> None:
                 "neighbor_ip": neighbor,
                 "neighbor_asn": PRIVATE_ASNS[1],
                 "local_asn": PRIVATE_ASNS[0],
+                "local_router_id": str(ipaddress.ip_network(network).network_address + 1),
                 "enabled": False,
             },
         )

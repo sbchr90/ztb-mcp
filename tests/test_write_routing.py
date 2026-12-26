@@ -379,7 +379,13 @@ def writes(state, status=200):
     return respond
 
 
-CREATE = {"cluster_id": 7, "neighbor_ip": "10.0.40.9", "neighbor_asn": 65020, "local_asn": 65001}
+CREATE = {
+    "cluster_id": 7,
+    "neighbor_ip": "10.0.40.9",
+    "neighbor_asn": 65020,
+    "local_asn": 65001,
+    "local_router_id": "10.0.40.1",
+}
 
 
 async def test_create_bgp_peer_sends_a_deterministic_bgp_id_and_no_password(settings, api, transport):
@@ -421,6 +427,8 @@ async def test_create_bgp_peer_sends_a_deterministic_bgp_id_and_no_password(sett
         "neigh_as_number": 65020,
         "neigh_router_id": "10.0.40.9",
         "local_as_number": 65001,
+        "local_router_id": "10.0.40.1",
+        "router_id": "10.0.40.1",  # defaults to local_router_id
         "ebgp_multihop": 1,
         "hold_time": 180,
         "graceful_restart_enabled": False,

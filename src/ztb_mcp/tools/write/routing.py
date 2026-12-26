@@ -654,7 +654,7 @@ async def _plan_create_bgp(
     neighbor_ip: str,
     neighbor_asn: int,
     local_asn: int,
-    local_router_id: str | None,
+    local_router_id: str,
     router_id: str | None,
     hold_time: int,
     ebgp_multihop: int,
@@ -693,10 +693,9 @@ async def _plan_create_bgp(
         "share_over_rt": share_over_rt,
         "route_filter_enabled": api_filter is not None,
     }
-    if local_router_id is not None:
-        body["local_router_id"] = ipv4(local_router_id, "local_router_id")
-    if router_id is not None:
-        body["router_id"] = ipv4(router_id, "router_id")
+    # Lab-verified: ZTB rejects a peer without local_router_id ("Invalid local router id").
+    body["local_router_id"] = ipv4(local_router_id, "local_router_id")
+    body["router_id"] = ipv4(router_id, "router_id") if router_id is not None else body["local_router_id"]
     if api_filter is not None:
         body["route_filter"] = api_filter
 
@@ -1329,10 +1328,18 @@ def register(mcp: MCPServer, options: WriteOptions) -> None:
         neighbor_ip: Annotated[str, Field(max_length=45, description="Neighbor IP address")],
         neighbor_asn: Asn,
         local_asn: Asn,
+        local_router_id: Annotated[
+            str,
+            Field(
+                max_length=15,
+                description="IPv4 router ID of the cluster's side (ZTB requires it), e.g. its LAN gateway IP",
+            ),
+        ],
         plan: Annotated[Plan, Resolve(_plan_create_bgp)],
         answer: confirmation(_plan_create_bgp),
-        local_router_id: RouterId = None,
-        router_id: RouterId = None,
+        router_id: Annotated[
+            str | None, Field(max_length=15, description="IPv4 router ID (default: local_router_id)")
+        ] = None,
         hold_time: Annotated[int, Field(ge=3, le=65535, description="Hold time in seconds")] = 180,
         ebgp_multihop: Annotated[int, Field(ge=1, le=255, description="eBGP multihop TTL")] = 1,
         graceful_restart: Annotated[bool, Field(description="Graceful restart")] = False,
