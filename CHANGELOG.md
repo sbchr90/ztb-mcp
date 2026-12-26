@@ -7,7 +7,7 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-## [0.3.0] - 2026-12-25
+## [0.3.0] - 2026-12-26
 
 ### Added
 - `ztb_get_group_policy_rule`: one policy rule in full, with group names resolved.
