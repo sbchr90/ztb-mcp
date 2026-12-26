@@ -291,7 +291,8 @@ def register(mcp: MCPServer) -> None:
         ] = None,
         name: Annotated[str | None, Field(description="Only the policy with this name")] = None,
     ) -> dict[str, Any]:
-        """List segmentation (group) policies, in the order the API returns them, each with its rules
+        """List segmentation (group) policies in evaluation order (user, then global, then system;
+        the API's own order, verified against its sequence numbers), each with its rules
         in evaluation order (sequence_number). Each rule shows its action (accept/reject/...) and
         the source, destination, port and zone groups it matches as "<name> (id N)", plus the typed
         IDs. Wildcards (ID 0) are listed in the rule's `any`; IDs with no known group in
@@ -358,8 +359,8 @@ def register(mcp: MCPServer) -> None:
         )
         policies = None
         if policy_id is None:
-            # Policies carry no sequence field: the API's order of the policy list is used as
-            # their evaluation order (an assumption; see CLAUDE.md).
+            # The flat policy list has no sequence field, but its order is the evaluation order
+            # (live-verified against format=nested, whose slots carry real sequence numbers).
             rules_body, policies = await gather(
                 rules_call,
                 api_get_section(ctx, "/api/v2/group-policies", {"site_id": site_id, "type": policy_type}),
