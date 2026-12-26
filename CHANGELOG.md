@@ -7,6 +7,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-26
+
 ### Added
 - Read tools `ztb_list_networks` and `ztb_get_network`: a site's networks (VLANs, LAN/WAN/HA segments) with VLAN ID, range, prefix length, zone, interface names and gateway IDs, filterable by cluster.
 - Read tools `ztb_list_static_routes`, `ztb_list_bgp_peers` and `ztb_get_bgp_peer`. BGP peers show route filters with group names and `authentication_configured`, never the password.
@@ -113,7 +115,8 @@ First release.
 - `ztb-mcp --version`. The version is read from `pyproject.toml`.
 - MIT license.
 
-[Unreleased]: https://github.com/sbchr90/ztb-mcp/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/sbchr90/ztb-mcp/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/sbchr90/ztb-mcp/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/sbchr90/ztb-mcp/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/sbchr90/ztb-mcp/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/sbchr90/ztb-mcp/compare/v0.1.0...v0.2.0
