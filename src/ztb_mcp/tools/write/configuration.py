@@ -262,6 +262,19 @@ async def _plan_site(ctx: Context, tool: str, site_id: str, values: dict[str, An
 
     async def verify(ctx: Context, plan: Plan) -> Any:
         fresh, fresh_clusters, _ = await _site_state(ctx, site_id)
+        # Without every cluster's four values read back, "unchanged" can't be claimed. (Clusters that
+        # now disagree are not a read problem: that is a change the comparison below reports.)
+        unread = sorted(
+            {c.get("cluster_id") for c in clusters}
+            - {
+                c.get("cluster_id")
+                for c in fresh_clusters
+                if all(isinstance(c.get(k), bool) for k in CLUSTER_LEVEL)
+            },
+            key=str,
+        )
+        if unread:
+            return readback("unknown", cluster_values_unchanged=None, clusters_not_read_back=unread)
         now = _site_raw(fresh, fresh_clusters)
         states = []
         for change in update.diff:

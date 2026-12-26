@@ -569,3 +569,39 @@ async def test_update_group_with_a_stale_plan_id_is_blocked(settings, api, trans
     ).structured_content
     assert out["phase"] == "blocked" and any(plan_id in b for b in out["blockers"])
     assert not ask.messages and not others.called
+
+
+# ---- review regressions ---------------------------------------------------------------------------
+
+
+async def test_delete_group_blocks_when_the_reference_list_cannot_be_read(settings, api, transport):
+    api.get(f"/api/v2/groups/{GROUP_ID}").respond(json={"result": GROUP})
+    api.get(f"/api/v2/groups/{GROUP_ID}/policies").respond(
+        400, json={"statusCode": 400, "message": "failed to read policies: no response from policy service"}
+    )
+    api.get("/api/v2/groups").respond(json={"result": [ROW]})
+    delete = api.delete(f"/api/v2/groups/{GROUP_ID}").respond(204)
+    others = other_writes(api)
+    result = await call(
+        settings, transport, "groups", "ztb_delete_group", {"group_id": GROUP_ID}, elicitation=prompt()
+    )
+    assert (
+        result.structured_content["phase"] == "blocked" or result.structured_content["status"] == "cancelled"
+    )
+    assert not delete.called and not others.called
+
+
+@pytest.mark.parametrize("parents", ["50", "50,51", ["50"]])
+async def test_delete_group_blocks_a_group_nested_in_another_group(settings, api, transport, parents):
+    child = {**GROUP, "parent_groups": parents}
+    api.get(f"/api/v2/groups/{GROUP_ID}").respond(json={"result": child})
+    api.get(f"/api/v2/groups/{GROUP_ID}/policies").respond(json=NO_REFS)
+    api.get("/api/v2/groups").respond(json={"result": [{**ROW, **child}]})
+    delete = api.delete(f"/api/v2/groups/{GROUP_ID}").respond(204)
+    others = other_writes(api)
+    result = await call(
+        settings, transport, "groups", "ztb_delete_group", {"group_id": GROUP_ID}, elicitation=prompt()
+    )
+    out = result.structured_content
+    assert any("member of group" in b for b in out.get("blockers") or []), out
+    assert not delete.called and not others.called

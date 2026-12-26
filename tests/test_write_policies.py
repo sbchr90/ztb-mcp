@@ -1086,3 +1086,47 @@ async def test_update_policy_without_a_readable_rks_is_blocked(settings, api, tr
     ).structured_content
     assert out["phase"] == "blocked" and any(b.startswith("rks: missing") for b in out["blockers"])
     assert not others.called
+
+
+# ---- review regressions ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("flag", [{"template_id": 5}, {"is_recommended": True}, {"is_shadow_policy": True}])
+async def test_reorder_refuses_to_move_template_recommended_or_shadow_policies(
+    settings, api, transport, flag
+):
+    flat, nested = site_state()
+    flat, nested = copy.deepcopy(flat), copy.deepcopy(nested)
+    nested[0]["policy"].update(flag)
+    flat[0]["policy"].update(flag)
+    wire(api, flat, nested)
+    write = api.post("/api/v2/group-policies/resequence").respond(json={})
+    others = other_writes(api)
+    result = await call(
+        settings,
+        transport,
+        "policies",
+        "ztb_reorder_group_policies",
+        {"site_id": SITE_ID, "ordered_policy_ids": [102, 101]},
+        elicitation=prompt(),
+    )
+    out = result.structured_content
+    assert out["phase"] == "cancelled" or out["phase"] == "blocked", out
+    assert any("can't be moved" in b for b in out.get("blockers") or []), out
+    assert not write.called and not others.called
+
+
+async def test_update_rule_keeps_dst_app_segment_id_a_string(settings, api, transport):
+    segment = "216196257331281234"
+    the_rule = rule(1001, 101, dst_app_segment_id=segment, dst_app_segment_name="app-1")
+    rule_routes(api, the_rule=the_rule)
+    write = api.put("/api/v2/group-policy-rules/1001").respond(json={"result": {}})
+    await call(
+        settings,
+        transport,
+        "policies",
+        "ztb_update_group_policy_rule",
+        {"rule_id": 1001, "changes": {"log": False}},
+        elicitation=prompt(),
+    )
+    assert sent(write)["dst_app_segment_id"] == segment

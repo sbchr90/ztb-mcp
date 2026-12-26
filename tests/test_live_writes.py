@@ -118,8 +118,8 @@ async def _group_and_policy(call, site_id: str) -> None:
     group_id = policy_id = None
     try:
         created = await call("ztb_create_group", {"name": name, "group_type": "network", "members": MEMBERS})
-        assert created["phase"] == "verified", created
-        group_id = created["evidence"]["group_id"]
+        group_id = (created.get("evidence") or {}).get("group_id")  # before the assert: cleanup needs it
+        assert created["phase"] == "verified" and group_id, created
         updated = await call("ztb_update_group", {"group_id": group_id, "add": ADDED})
         assert updated["phase"] == "verified", updated
 
@@ -159,6 +159,9 @@ async def _group_and_policy(call, site_id: str) -> None:
             assert current["name"].startswith(PREFIX), "refusing to delete a policy this test didn't create"
             gone = await call("ztb_delete_group_policy", {"policy_id": policy_id})
             assert gone["phase"] == "verified", gone
+        if group_id is None:  # created but not confirmed: find it by its unique test name
+            listing = await call("ztb_list_groups", {"search": name, "group_type": "network"})
+            group_id = next((g["group_id"] for g in listing["items"] if g.get("name") == name), None)
         if group_id is not None:
             group = await call("ztb_get_group", {"group_id": group_id})
             group_name = str(group.get("name") or group.get("display_name") or "")

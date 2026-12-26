@@ -869,3 +869,41 @@ async def test_interface_monitoring_dry_run_and_decline(settings, api, transport
     ).structured_content
     assert declined["phase"] == "cancelled"
     assert not others.called
+
+
+# ---- review regressions ---------------------------------------------------------------------------
+
+
+async def test_site_verify_is_not_verified_when_cluster_values_cannot_be_reread(settings, api, transport):
+    routes = site_routes(api)
+    changed = {**SITE, "doh_enabled": True}
+    write = api.put(f"/api/v2/Site/{SITE_ID}").respond(json={"result": {}})
+    routes["site"].mock(
+        side_effect=lambda r: httpx.Response(200, json={"result": changed if write.called else SITE})
+    )
+    for cid, name in ((7, "c1"), (8, "c2")):
+        routes[cid].mock(
+            side_effect=lambda r, cid=cid, name=name: httpx.Response(
+                200,
+                json={
+                    "result": {"cluster_id": 0}
+                    if write.called
+                    else {"cluster_id": cid, "name": name, **CLUSTER_VALUES}
+                },
+            )
+        )
+    result = await call(
+        settings,
+        transport,
+        "configuration",
+        "ztb_update_site_settings",
+        {"site_id": SITE_ID, "changes": {"doh_enabled": True}},
+        elicitation=prompt(),
+    )
+    assert write.call_count == 1
+    out = result.structured_content
+    assert result.is_error or not (
+        out["phase"] == "verified" and out["evidence"].get("cluster_values_unchanged")
+    )
+    if not result.is_error:
+        assert out["evidence"].get("cluster_values_unchanged") is None

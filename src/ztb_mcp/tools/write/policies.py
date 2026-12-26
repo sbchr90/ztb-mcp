@@ -1152,10 +1152,14 @@ async def _plan_create_rule(
 # ---- update rule ----------------------------------------------------------------------------------
 
 
+_STRING_IDS = frozenset({"site_id", "dst_app_segment_id"})
+
+
 def rule_put_raw(rule: dict[str, Any], *, policy_type: Any, site_id: Any) -> dict[str, Any]:
     """The rule GET plus what its PUT needs and the GET lacks: `type` (from the parent policy)
-    and a non-empty `site_id`. IDs are sent as ints."""
-    raw = {k: (_int(v) if k.endswith("_id") and k != "site_id" else v) for k, v in rule.items()}
+    and a non-empty `site_id`. Group, policy and module IDs are sent as ints; site_id and
+    dst_app_segment_id (a ZPA segment ID, a numeric string in the PUT) keep their string form."""
+    raw = {k: (_int(v) if k.endswith("_id") and k not in _STRING_IDS else v) for k, v in rule.items()}
     raw["type"] = policy_type
     if site_id:
         raw["site_id"] = site_id
@@ -1303,6 +1307,13 @@ async def _plan_reorder(ctx: Context, site_id: str, ordered_policy_ids: list[int
         )
     if extra:
         blockers.append(f"not user policies of this site: {', '.join(str(p) for p in extra)}")
+    if not missing and not extra:
+        # A policy this tool may not change (template, recommender, shadow) must keep its position.
+        for old, (entry, new_pid) in enumerate(zip(users, ordered_policy_ids, strict=True)):
+            pid = entry.get("policy_id")
+            reasons = [r for r in policy_blockers(entry.get("policy") or entry) if "module" not in r]
+            if reasons and (new_pid != pid or ordered_policy_ids.index(pid) != old):
+                blockers.append(f"policy {names[pid]} can't be moved: {'; '.join(reasons)}")
     sequence_numbers = sorted(e.get("sequence_number") or 0 for e in users)
     body = {
         "policy_sequence": [

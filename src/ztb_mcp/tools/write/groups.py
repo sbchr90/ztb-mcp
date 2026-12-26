@@ -160,14 +160,19 @@ async def _group(ctx: Context, group_id: int) -> tuple[dict[str, Any] | None, in
 
 async def _referencing_policies(ctx: Context, group_id: int) -> tuple[list[dict[str, Any]], Check]:
     """Every policy (group, dns, pbr, remote access) that references the group, and a check that
-    says whether that list could be read."""
+    says whether that list could be read.
+
+    Only a 200 with a list counts as read (live, a group with no references returns `result: []`).
+    Any error, a 204 envelope or another shape fails the check: "couldn't read" is never "none".
+    """
     section = await api_get_section(ctx, f"/api/v2/groups/{seg(group_id)}/policies")
-    if section.availability == "not_configured":
-        return [], Check("referencing policies read", True)
     if section.availability != "ok":
         return [], Check("referencing policies read", False, True, section.error or section.availability)
+    entries = result_of(section.body)
+    if not isinstance(entries, list):
+        return [], Check("referencing policies read", False, True, "unexpected response shape")
     refs: list[dict[str, Any]] = []
-    for entry in result_of(section.body) or []:
+    for entry in entries:
         if not isinstance(entry, dict):
             continue
         for policy in entry.get("policies") or []:
@@ -180,6 +185,18 @@ async def _referencing_policies(ctx: Context, group_id: int) -> tuple[list[dict[
                     }
                 )
     return refs, Check("referencing policies read", True)
+
+
+def _parent_groups(group: dict[str, Any] | None) -> list[str]:
+    """The groups this group is nested in (`parent_groups`: null, "", a comma string or a list)."""
+    raw = (group or {}).get("parent_groups")
+    if isinstance(raw, list):
+        items = [str(x).strip() for x in raw]
+    elif isinstance(raw, (str, int)):
+        items = [x.strip() for x in str(raw).split(",")]
+    else:
+        items = []
+    return [x for x in items if x]
 
 
 async def _list_row(ctx: Context, group_id: int) -> tuple[dict[str, Any] | None, Check]:
@@ -397,6 +414,12 @@ async def _plan_update_group(
         warnings.append(
             f"the change applies at once to {len(refs)} referencing policy(ies): " + ", ".join(names[:20])
         )
+    parents = _parent_groups(group)
+    if parents and "member_attributes" in body:
+        warnings.append(
+            f"the group is nested in group(s) {', '.join(parents)}: the change also applies wherever "
+            "those groups are used (check them with ztb_get_group)"
+        )
 
     async def verify(ctx: Context, plan: Plan) -> Any:
         fresh, fresh_status = await _group(ctx, group_id)
@@ -464,7 +487,15 @@ async def _plan_delete_group(ctx: Context, group_id: int) -> Plan:
             f"the group is referenced by {len(refs)} policy(ies): "
             + ", ".join(f"{r.get('name')} ({r.get('policy_type')})" for r in refs[:20])
         )
+    parents = _parent_groups(group)
+    if parents:
+        blockers.append(
+            f"the group is a member of group(s) {', '.join(parents)}: deleting it would shrink them "
+            "wherever they are used; remove it from those groups first"
+        )
     current = _summary(group, group_id)
+    if parents:
+        current["parent_groups"] = parents
     if row is not None:
         current["members_count"] = row.get("members_count", current.get("members_count"))
         current["policy_count"] = policy_count
