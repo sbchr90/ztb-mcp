@@ -1,6 +1,6 @@
 [project]
 name = "ztb-mcp"
-version = "0.5.0"
+version = "0.6.0"
 description = "MCP server for the Zscaler Zero Trust Branch (ZTB) API"
 readme = "README.md"
 license = "MIT"
