@@ -7,6 +7,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-26
+
 ### Added
 - Write group `groups`: `ztb_create_group`, `ztb_update_group` (add, remove or replace members) and `ztb_delete_group`, for user network, MAC and L4 port groups. Members are validated per type, system, hidden, shadow and recommender groups are refused, and a group still referenced by a policy or nested in another group can't be deleted. Update previews list every referencing policy.
 - Write group `policies`: `ztb_create_group_policy`, `ztb_update_group_policy` (name, description, logging), `ztb_update_group_policy_rule`, `ztb_reorder_group_policies` and `ztb_delete_group_policy`, for site user policies. Wildcards must be given as `"any"` (for source and destination: ZTB's built-in `System-Allow-All-Group`), new policies take Ransomware Kill Switch levels (`rks_states`, default green), group types are checked per slot, exact duplicate rules are refused, and previews add a local shadowing prediction (`prediction (local)`) and ZTB's policychecker output (`server validation`). A new policy's result reports its `policy_id` and actual position.
@@ -91,7 +93,8 @@ First release.
 - `ztb-mcp --version`. The version is read from `pyproject.toml`.
 - MIT license.
 
-[Unreleased]: https://github.com/sbchr90/ztb-mcp/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/sbchr90/ztb-mcp/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/sbchr90/ztb-mcp/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/sbchr90/ztb-mcp/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/sbchr90/ztb-mcp/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/sbchr90/ztb-mcp/releases/tag/v0.1.0
