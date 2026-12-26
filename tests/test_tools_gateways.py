@@ -1,3 +1,5 @@
+import httpx
+
 from tests.conftest import GW_ID, SITE_ID, query
 
 SITES = {
@@ -109,3 +111,82 @@ async def test_appliances_use_offset_paging(api, call):
     route = api.get("/api/v2/appliance/").respond(json={"count": 0, "result": []})
     await call("ztb_list_appliances", {"page": 3, "limit": 10, "unassigned_only": True})
     assert query(route) == {"offset": "20", "pageSize": "10", "unassigned": "true"}
+
+
+OVERVIEW = {
+    "result": {"clusters": [{"cluster_id": 7, "cluster_name": "c1"}, {"cluster_id": 9, "cluster_name": "c9"}]}
+}
+
+
+async def test_get_cluster_by_id_resolves_site_and_name(api, call):
+    api.get("/api/v2/Site/").respond(json=SITES)
+    api.get(f"/api/v2/Site/siteByID/{SITE_ID}/overview").respond(json=OVERVIEW)
+    by_name = api.get("/api/v2/cluster/clusterByName/get").respond(
+        json={"result": {"cluster_id": 7, "cluster_name": "c1", "dns_override": False}}
+    )
+    out = (await call("ztb_get_cluster", {"cluster_id": 7})).structured_content
+    assert query(by_name) == {"cluster_name": "c1", "site_name": "branch-1"}
+    assert out == {
+        "cluster_id": 7,
+        "cluster_name": "c1",
+        "dns_override": False,
+        "site_id": SITE_ID,
+        "site_name": "branch-1",
+    }
+
+
+async def test_get_cluster_by_id_verifies_the_result(api, call):
+    api.get("/api/v2/Site/").respond(json=SITES)
+    api.get(f"/api/v2/Site/siteByID/{SITE_ID}/overview").respond(json=OVERVIEW)
+    api.get("/api/v2/cluster/clusterByName/get").respond(json={"result": {"cluster_id": 9}})
+    result = await call("ztb_get_cluster", {"cluster_id": 7})
+    assert result.is_error and "could not be verified" in result.content[0].text
+
+
+async def test_get_cluster_by_id_rejects_unknown_and_conflicting_clusters(api, call):
+    sites = api.get("/api/v2/Site/").respond(json=SITES)
+    assert "not found" in (await call("ztb_get_cluster", {"cluster_id": 8})).content[0].text
+    other = {
+        "id": "33333333-3333-3333-3333-333333333333",
+        "name": "branch-2",
+        "clusters": [{"cluster_id": 7}],
+    }
+    sites.respond(json={"result": {"count": 2, "rows": [SITES["result"]["rows"][0], other]}})
+    result = await call("ztb_get_cluster", {"cluster_id": 7})
+    assert result.is_error and "more than one site" in result.content[0].text
+
+
+async def test_get_cluster_needs_exactly_one_form(call):
+    assert (await call("ztb_get_cluster", {})).is_error
+    assert (await call("ztb_get_cluster", {"cluster_name": "c1"})).is_error
+    assert (await call("ztb_get_cluster", {"cluster_id": 7, "cluster_name": "c1"})).is_error
+    assert (await call("ztb_get_cluster", {"cluster_id": 0})).is_error
+
+
+async def test_list_gateways_reads_every_site_page_and_warns_on_conflicts(api, call):
+    rows = [
+        {"id": f"00000000-0000-0000-0000-{i:012d}", "name": f"s{i}", "clusters": [{"cluster_id": 1000 + i}]}
+        for i in range(200)
+    ]
+    late = {"id": SITE_ID, "name": "branch-1", "clusters": [{"cluster_id": 7}]}
+    dup = {
+        "id": "44444444-4444-4444-4444-444444444444",
+        "name": "branch-x",
+        "clusters": [{"cluster_id": 1003}],
+    }
+
+    def sites(request):
+        page = request.url.params["page"]
+        body = rows if page == "0" else [late, dup]
+        return httpx.Response(200, json={"result": {"count": 202, "rows": body}})
+
+    route = api.get("/api/v2/Site/").mock(side_effect=sites)
+    api.get("/api/v2/Gateway/").respond(
+        json={"result": {"count": 2, "rows": [GATEWAY, {"gateway_id": "g3", "cluster_id": 1003}]}}
+    )
+    out = (await call("ztb_list_gateways", {})).structured_content
+    assert route.call_count == 2
+    first, second = out["items"]
+    assert first["site_name"] == "branch-1"  # cluster 7 is on the second page of sites
+    assert "site_id" not in second  # cluster 1003 is under two sites: left unresolved
+    assert any("cluster 1003" in w for w in out["warnings"])

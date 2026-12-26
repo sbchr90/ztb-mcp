@@ -15,8 +15,10 @@ from ._common import (
     Page,
     SiteId,
     api_get,
+    api_get_section,
     gather,
     require_one,
+    section_report,
     seg,
 )
 
@@ -81,16 +83,16 @@ def register(mcp: MCPServer) -> None:
             value = (by_name.get("result") or by_name).get("id")
         detail, overview = await gather(
             api_get(ctx, f"/api/v2/Site/siteByID/{seg(value)}", hint=NOT_FOUND_HINT),
-            api_get(ctx, f"/api/v2/Site/siteByID/{seg(value)}/overview", hint=NOT_FOUND_HINT),
+            api_get_section(ctx, f"/api/v2/Site/siteByID/{seg(value)}/overview"),
         )
         settings = detail.get("result") or detail
-        summary = overview.get("result") or {}
+        summary = (overview.body or {}).get("result") or {}
         # The overview is the richer view; add the settings it doesn't include.
         merged = {
             k: v for k, v in settings.items() if k not in summary and k not in ("createdAt", "updatedAt")
         }
         merged.update(summary)
-        return clean(merged)
+        return {**clean(merged), **section_report({"overview": overview})}
 
     @mcp.tool(annotations=READ_ONLY)
     async def ztb_list_site_sublocations(ctx: Context, site_id: SiteId) -> dict[str, Any]:

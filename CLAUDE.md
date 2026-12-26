@@ -59,17 +59,31 @@ Config comes from `.env` (see `.env.example`): `ZTB_API_URL`, `ZTB_API_KEY`, opt
   - lives in `tools/write/` and is listed in its module's `TOOLS` and `GROUP`;
   - is registered only if named in `--enable-write-tools` (there is no "all" wildcard);
   - is annotated `read_only_hint=False` with an honest `destructive_hint`/`idempotent_hint`;
-  - goes through `_guard.execute()`. Never call `client.write()` from anywhere else.
+  - takes `dry_run` and `expected_plan_id` (registration fails otherwise);
+  - goes through `_guard.execute()`. Never call `client.write()` from anywhere else: `test_only_the_guard_calls_client_write` checks this statically, and `test_write_tool_bodies_only_call_execute` checks that each tool body is that one call.
 - **Confirmation comes from the user, not the LLM.**
   - Impactful writes (anything but acknowledge, snooze and similar) set `Plan.confirm=True` and are confirmed via elicitation. The prompt text is built server-side from a fresh GET of the affected objects plus the exact request.
   - The prompt fails closed on clients without elicitation. `--write-confirmation client` is the operator's explicit opt-out.
-  - Never add a tool parameter such as `confirm: bool` that the LLM can set to skip this.
-- **Plans must be deterministic.** On protocol 2026-07-28 the plan resolver re-runs every round, and the SDK re-asks a question whose text changed. Volatile values (timestamps) go in `Plan.finalize`, not in the body.
-- **Updates are read-modify-write** (`merge_update`): GET the raw object, change only the fields the caller passed, send it back. The raw object never leaves the server, so stored secrets (e.g. the BGP password) survive.
+  - Never add a tool parameter such as `confirm: bool` that the LLM can set to skip this. `expected_plan_id` only adds a check; it never replaces the prompt.
+  - After a "yes", the `approve` resolver rebuilds the plan from a fresh read, and `execute()` blocks if the `plan_id` changed. This is what protects legacy (mid-call) elicitation.
+  - A confirmation is never truncated. One longer than `MAX_PROMPT_CHARS` becomes a blocker ("split it into smaller calls"). For bulk plans set `Plan.preview_fields`, so the prompt shows one compact line per target.
+- **Plans must be deterministic.** On protocol 2026-07-28 the plan resolver re-runs every round, and the SDK re-asks a question whose text changed. Volatile values (timestamps) go in `Plan.finalize`, not in the body. `plan_id` hashes the tenant, tool, request (preview body), targets, `identity` (default: `current` minus volatile keys such as counters and `last_*` times), dependencies, steps and checks, never a timestamp. If a plan's `current` has other fields that change on their own, pass an explicit `identity`.
+- **Every plan is bound to a tenant:** plan functions set `tenant_ref=await tenant_of(ctx)`. A plan without one is blocked, and so is one built for a different tenant than the current login.
+- **Blockers, not guesses.** Plans report `blockers`, required `checks` (e.g. `freshness_check`, `scope_checks`: an incomplete or conflicting site index fails them) and `no_change`. Any of these means zero writes, and nobody is asked to confirm.
+- **Updates are read-modify-write** (`_merge.merge_update(raw, changes, contract, clear=...)`): GET the raw object, change only the fields the caller set, send it back.
+  - `changes` is a `Patch` model (`extra="forbid"`). Omitted fields stay as they are, and `false`/`0` are kept. Clearing a field needs `clear_fields`; an explicit null is rejected.
+  - Nested objects are merged deeply.
+  - The `UpdateContract` lists the PUT fields and maps GET names to PUT names (e.g. rule `dst_zone_negate` -> `dst_zone_group_negate`, BGP `psk` -> `password` as a server-side secret). A field the caller doesn't change that is missing from the GET or masked (`****`) blocks the send.
+  - Update plans set `show_body=False` and `diff=update.diff`: only the redacted diff reaches the LLM. The raw object never leaves the server, so stored secrets survive.
 - **Never take secrets as tool parameters.** Passwords and keys are set in the admin UI. Elicitation must never ask for them either.
-- **Never use mass or "all" endpoints** (`bulkAcknowledgeAll`, `bulkIgnoreAll`, `DELETE /api/v2/group-policies`, `DELETE /api/v3/Staticroute/config/{cluster_id}`, `nac-lite/delete/all`), deprecated endpoints, or machine-to-machine reports. `tests/test_write_framework.py` keeps a denylist; extend it when you find more.
+- **Never use mass or "all" endpoints** (`bulkAcknowledgeAll`, `bulkIgnoreAll`, `DELETE /api/v2/groups`, `DELETE /api/v2/group-policies`, `DELETE /api/v2/group-policy-rules`, `DELETE /api/v3/Staticroute/config/{cluster_id}`, `nac-lite/delete/all`, imports, `removeunusedgroups`, `clearhitcount`), tenant-wide settings (`PUT /api/v3/settings`, `secure-dns`, `PUT /group-membership`), deprecated endpoints, or machine-to-machine endpoints (`bgpstatusall`, `POST vrrp/vrrpstatus`, `updateVrrpState`, `cluster/ipsec-status`, `execute-cmd`, `troubleshoot/publish`, `bulk-update-tenants-releases`, `gwimages/.../files`, `ClusterGateway/get`, `/api/v3/pub/`). Two denylists enforce this; extend both when you find more:
+  - `src/ztb_mcp/denylist.py`, checked by the guard before every send, with method-aware patterns;
+  - the static source scan in `tests/test_write_framework.py`.
 - **Bulk inputs are capped** at `MAX_IDS` (100) and de-duplicated. Unknown IDs stop the call before anything is sent.
-- **The client never auto-retries a POST/PATCH that may have reached ZTB** (only 429 and connection-not-made). PUT and DELETE may retry 502–504.
+- **The client never auto-retries a write that may have reached ZTB** (only 429 and connection-not-made), unless the plan sets `safe_to_repeat=True`: an idempotent request such as triage `bulkIgnore` or a pure read-modify-write PUT. `client.write(..., safe_to_repeat=False)` is the default. Never set it for action endpoints (a PUT that triggers an upgrade or a resequence).
+- **Lost responses are read back, never resent.** `ZTBError.sent` is False (never reached ZTB), True (ZTB answered) or None (it may have arrived). `outcome_unknown` is None or a 5xx. Then the guard runs `Plan.verify` and reports `verified`, "not applied" (phase `failed`) or `unknown`, with `operation_id` and `verify_with`. Give every new plan a `verify` read-back if you can, and a `verify_with` pointer otherwise.
+- **Unknown tool arguments:** the SDK silently ignores arguments a tool doesn't have (`ArgModelBase` has no `extra="forbid"`). Write tools reject them: `WriteOptions.reject_unknown_arguments` compares the raw `ctx.request_context.params["arguments"]` with the tool's signature. Read tools still ignore them, which is a known limitation and harmless there.
+- **Audit events** are one JSON line per write call on the `ztb_mcp.audit` logger: `ts`, `operation_id`, `tenant_ref`, `tool`, `method`, `path`, `targets`, `plan_id` and `phase`, never a body or API text. `server.configure_audit_logging()` gives that logger its own stderr handler, so `--log-level` can't silence it.
 - **TLS:** verification stays on. A certificate error means a trust-store problem, not a reason for `verify=False`: use `truststore`, or `ZTB_CA_BUNDLE`. `ZTB_VERIFY_TLS=false` is for short local debugging only and never goes into committed config or docs.
 - **streamable-http has no authentication layer yet.** It binds to `127.0.0.1` only. Never bind it to `0.0.0.0` or expose it through a tunnel, reverse proxy or container port mapping until MCP authorization and host/origin checks are in place.
 - **Docker:** the image is stdio-only. No `EXPOSE`, never run it with `-p` or the HTTP transport. `.dockerignore` is an allowlist: don't turn it into a denylist, because `.env`, `swagger.json`, `protocols/` and `certs/` must never reach the build context. CA certificates enter the build only as a BuildKit secret (`--secret id=zscaler_ca`), never via `COPY` or `ARG`.
@@ -90,10 +104,12 @@ Config comes from `.env` (see `.env.example`): `ZTB_API_URL`, `ZTB_API_KEY`, opt
 
 Request flow (reads): tool function → `tools/_common.api_get()` → `ZTBClient.get()` → `shaping.*` → tool result.
 
-Write flow (`tools/write/`, see the `_guard.py` docstring):
-- A module-level `_plan_x(ctx, <tool args by name>) -> Plan` does the GETs and describes the request.
-- The tool has two hidden parameters filled by SDK resolvers before the body runs: `plan: Annotated[Plan, Resolve(_plan_x)]` and `answer: options.confirmation_for(_plan_x)`, which asks the user via elicitation.
-- The body is `return await execute(ctx, options, plan, answer, dry_run)`.
+Write flow (`tools/write/`, see the `_guard.py` docstring for the full order of checks):
+- A module-level `_plan_x(ctx, <tool args by name>) -> Plan` does the GETs and describes the request. It sets `tenant_ref`, plus `blockers`, `checks`, `warnings`, `diff`, `no_change`, `safe_to_repeat`, `verify`/`verify_with` and `recovery` as they apply. For multi-step changes it sets `steps` (sent in order; a failure stops the rest and gives phase `partial` with `created_ids`).
+- The tool has two hidden parameters filled by SDK resolvers before the body runs: `plan: Annotated[Plan, Resolve(_plan_x)]` and `answer: options.confirmation_for(_plan_x)`. The latter is two resolvers. `ask` shows the prompt; it is skipped for dry runs, low-impact writes and blocked plans. `approve` re-plans after a yes. `approve` takes the plan function's arguments by name, through a generated `__signature__`.
+- The body is `return await execute(ctx, options, plan, answer, dry_run, expected_plan_id)`.
+- Results keep `status` (`applied`/`dry_run`/`cancelled`) and add `phase`. Dry run: preview, blocked or no_change map to `dry_run`. Live: blocked, no_change or cancelled map to `cancelled`; accepted, verified or partial map to `applied`. Failed and unknown raise a `ToolError`. `verified` needs a fresh read-back.
+- Groups: `KNOWN_GROUPS` in `tools/write/__init__.py` lists the reserved names (`triage`, `configuration`, `groups`, `policies`, `routing`, `upgrades`, `recovery`, `diagnostics`). A group is registered only once its module has tools.
 - Resolvers work on both protocol generations: a mid-call `elicitation/create`, or an input-required round trip on 2026-07-28+.
 - Write modules must not use `from __future__ import annotations`, because the SDK reads the hidden parameters with `get_type_hints` and can't resolve closure names in strings. `test_enabling_a_group_registers_exactly_its_tools` checks that `plan`/`answer` never appear in the input schema.
 
@@ -104,12 +120,15 @@ Write flow (`tools/write/`, see the `_guard.py` docstring):
   - `seg()`: URL-encode every value placed in a path.
   - `api_get(..., hint=)`: turns `ZTBError` into `ToolError`, adding the hint on 400/404.
   - `api_get_optional()`: returns `None` for "not configured".
-  - `gather()`: runs independent calls concurrently.
-  - `cluster_sites()`: maps cluster_id to its site, since gateways only carry a `cluster_id`.
+  - `api_get_section()` + `section_report()`: for combined tools. A section never raises; it is `ok`, `empty`, `not_configured`, `unsupported` (404 "page not found", 405, 501) or `unavailable` (any other error, message in `errors`).
+  - `fetch_all(ctx, path, params, key=, page_key=, size_key=, size=, max_pages=, rows_of=, until=)`: every page of a 0-based paged endpoint. It returns `Fetched(rows, complete, pages, reason)`, and `reason` is `repeated_page`, `conflicting_duplicate`, `count_mismatch` or `max_pages`. Never read just one page of an index.
+  - `gather()`: runs independent calls concurrently. `memoized(ctx, key, factory)`: once per tool call.
+  - `cluster_index()` / `cluster_sites()`: map cluster_id to its site from every page of `/api/v2/Site/`, since gateways only carry a `cluster_id`. A cluster under two sites is a conflict, left out of `sites`.
   - `require_one()`: for tools that take "ID or name".
-- **Combined tools:** some tools answer one question from several endpoints, such as `ztb_get_routing_status`, `ztb_get_ha_status`, `ztb_get_tunnel_status`, `ztb_get_site` (settings + overview) and `ztb_get_group` (group + referencing policies). Policy tools resolve rule group IDs to names (`policies.group_names`). `ztb_get_gateway_metrics` covers all 14 `/api/argus/v1/*` endpoints and summarizes each series (`telemetry.summarize_series`) instead of returning raw points. Byte columns become `*_gib` plus `used_pct`, and `processes` is condensed by `summarize_processes`.
+- **Combined tools:** some tools answer one question from several endpoints, such as `ztb_get_routing_status`, `ztb_get_ha_status`, `ztb_get_tunnel_status`, `ztb_get_site` (settings + overview) and `ztb_get_group` (group + referencing policies). They report `availability` per section instead of failing as a whole. `ztb_get_ha_status` maps the cluster to its site and pages through `/api/v2/Gateway/?siteID=`; an unknown cluster is an error. It returns `meta` with `complete`, `retrieved_at` and `source_time` (the oldest `last_poll_updated`). `ztb_get_cluster` by ID goes site index → site overview (cluster name) → `clusterByName`, and verifies the returned `cluster_id`.
+- **Policy group references** (`policies.resolve_group_names`): names come from the rule's own `*_name` fields first, then every page of `/api/v2/groups` (stopping once all are found), then at most 50 `GET /groups/{id}`. Rules keep the `"<name> (id N)"` strings and add typed `*_group_id` ints. ID 0 goes in `any`, an ID with no group found goes in `unresolved`, and the response has `complete`. Rule lists are ordered by the policy list's order (`policy_sequence`, `order`), then `sequence_number`. `ztb_get_gateway_metrics` covers all 14 `/api/argus/v1/*` endpoints and summarizes each series (`telemetry.summarize_series`) instead of returning raw points. Byte columns become `*_gib` plus `used_pct`, and `processes` is condensed by `summarize_processes`.
 - **Parsing raw text:** IPsec `tun_status[].status` is strongSwan `swanctl --list-sas` text, parsed by `ipsec.parse_ipsec_status()` (SPIs dropped). It returns `None` for an unknown format, and the tool then falls back to `raw_status`. `include_raw=true` always adds it.
-- **`client.ZTBClient`** logs in lazily (`POST /api/v3/api-key-auth/login`, `{"api_key": ...}` → `result.delegate_token`). It sends `authorization: Bearer <token>`; this was verified live, and the raw token without `Bearer` gets a 401. Tokens are JWTs valid for about 1 hour. The client refreshes 60 s before `exp` and re-logs in once on a 401. It retries 429/502–504 and transport errors, and raises `ZTBError` for HTTP errors **and** for `statusCode >= 400` inside a 200 envelope. `get()` returns the **whole body**, not `result`, because some endpoints put `count`/`total` beside `result`. Params set to `None` are dropped.
+- **`client.ZTBClient`** derives `tenant_ref` at each login: `"t_" + sha256(host + "\0" + customer_id)[:16]`. It decodes the delegate JWT's `customer_id` claim without verification and never logs the claims. It falls back to a `customer_name` hash, shown in `tenant_ref_source`. It logs in lazily (`POST /api/v3/api-key-auth/login`, `{"api_key": ...}` → `result.delegate_token`). It sends `authorization: Bearer <token>`; this was verified live, and the raw token without `Bearer` gets a 401. Tokens are JWTs valid for about 1 hour. The client refreshes 60 s before `exp` and re-logs in once on a 401. It retries 429/502–504 and transport errors, and raises `ZTBError` for HTTP errors **and** for `statusCode >= 400` inside a 200 envelope. `get()` returns the **whole body**, not `result`, because some endpoints put `count`/`total` beside `result`. Params set to `None` are dropped.
 - **TLS:** `client.tls_verify()` defaults to `truststore` (the OS trust store). This is required because the dev machine runs Zscaler Client Connector SSL inspection, which re-signs certificates with a Zscaler root CA that certifi lacks. `ZTB_CA_BUNDLE` adds a CA on top of the default store (`ssl.create_default_context()` + `load_verify_locations`), for Docker/CI where the OS store lacks the Zscaler root (see Security rules). That path clears `ssl.VERIFY_X509_STRICT`: Python 3.13+ sets it by default, and it rejects the Zscaler Root CA ("Basic Constraints of CA cert not marked critical"). The Colima VM needs the CA too, or image pulls fail with x509 errors (README, Run with Docker).
 - **`shaping.py`** applies to every response:
   - `redact()` recursively drops keys matching token, secret, password, api_key, activation_link/code, wireguard keys and similar. ZTB echoes `token`/`refresh_token`/`id_token`/`cluster_token` in envelopes, sites carry `secret_key`, and gateways carry `activation_link`.
@@ -123,6 +142,8 @@ The spec has no host and documents almost no parameter semantics. Before writing
   - Counted **from 0**: `Site`, `Gateway`, `alarm`, `v3/device`, `groups`, `compromised-device`. Page size is `limit`, except `size` for alarm and groups.
   - Offset-based: `appliance` (`offset`/`pageSize`) and `recommendations/*` (`offset`/`limit`, with `total` in the reply).
   - Every tool exposes a 1-based `page` and converts.
+  - Live-verified: `/api/v2/Site/` and `/api/v2/Gateway/?siteID=` honour page > 0, and their `result.count` is the (filtered) total. Gateway rows carry `gateway_id`, not `id`.
+  - `/api/v2/groups` returns a bare `result` list with no count: page until a short page. It **ignores `site_id`**: the same rows come back with or without it, so don't pass it for lookups.
 - **Enum values, live-verified and exposed as `Literal[...]`** (anything else returns HTTP 400):
   - Site `gatewayType`: `access` | `isolation`.
   - Alarm `tab`: `active` | `acknowledged`. Alarm `severity`: `critical` | `error` | `warning` | `informational`.
@@ -133,7 +154,11 @@ The spec has no host and documents almost no parameter semantics. Before writing
 - **Other endpoint quirks:**
   - `siteByID` returns every field twice, at the top level and in `result`.
   - `/Site/{id}/sublocations` returns `{sublocations: [...]}`, unlike the spec.
-  - `clusterByName` needs both `cluster_name` and `site_name`; with only the name it returns an empty record (`cluster_id: 0`).
+  - `clusterByName` needs both `cluster_name` and `site_name`; with only the name it returns an empty record (`cluster_id: 0`). There is no cluster-by-ID endpoint.
+  - `GET /api/v2/Customer/config` returns HTTP 403 for API-key tokens, and it carries Elastic credentials anyway: don't use it. The tenant ID comes from the delegate JWT's `customer_id` claim.
+  - Policy rules encode a wildcard as group ID 0: `dst_port_group_name` "All", `ts_group_name` "None", zone names "". `src_port_group_id` is 0 and has no name field. IDs are ints (the spec says string). Zone negation is `src_zone_negate`/`dst_zone_negate`; the PUT body calls it `*_zone_group_negate`.
+  - `group-policies` rows are `{policy, policy_rules, hit_count, rks}`. A policy has **no sequence field**, so the policy list's own order is taken as its evaluation order. This is an assumption: `format=nested` has a policy-level `sequence_number`, but it hasn't been verified live. Within a policy, rules are ordered by `sequence_number`. Rules have no enabled/disabled flag.
+  - ZTB has no staging, commit, revision or ETag: config writes apply immediately (`mode="immediate"`). Drift detection is emulated with `plan_id`.
   - `/Gateway/interfaces` needs `gatewayId` or `siteID`.
   - Argus metrics reject ranges over 12 h. Steps are 1 min, or 10 min for QoS.
   - ZTB error messages often end in `\n` or are empty; the client trims them.
@@ -159,7 +184,10 @@ Other people contribute to this repo, so every change follows [CONTRIBUTING.md](
 ## Conventions
 
 - Read tools (`tools/*.py`) must be read-only. `tests/test_server.py::test_all_tools_are_read_only` enforces the `ztb_` prefix and `read_only_hint` on the default server. `test_read_modules_never_write` checks statically that they never call `write()`.
-- Write tool tests go in `tests/test_write_<group>.py`. Use `Client(build_server(..., write_tools=resolve("<group>")), elicitation_callback=...)`. Assert the exact method, path and body, and whether a prompt was shown. The shared rails (dry run, decline/cancel, fail-closed, both protocol modes, retries) are covered once in `tests/test_write_framework.py`.
+- Write tool tests go in `tests/test_write_<group>.py`. Use `Client(build_server(..., write_tools=resolve("<group>")), elicitation_callback=...)`. Assert the exact method, path and body, and whether a prompt was shown. The shared rails are covered once:
+  - `tests/test_write_framework.py`: dry run, decline/cancel, fail-closed, both protocol modes, retries, audit, static checks;
+  - `tests/test_write_guard.py`: plan IDs, blockers, drift, tenant binding, lost responses, steps. It calls `execute()` directly with a fake ctx for plans no tool builds yet;
+  - `tests/test_write_merge.py`: `merge_update`.
 - Tool tests go in `tests/test_tools_<area>.py`. They call the tool through `Client(build_server(...))`, assert the exact upstream query params, and assert that sensitive values are absent from `result.content[0].text`.
 - Ruff ignores `SIM108` on purpose: use explicit if/else rather than ternaries.
 - Log to stderr only. stdout is the MCP protocol channel on stdio.

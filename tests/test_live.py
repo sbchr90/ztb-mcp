@@ -65,6 +65,7 @@ async def test_every_tool_against_tenant(live_settings):
             await call(
                 "ztb_get_cluster", {"cluster_name": clusters[0]["cluster_name"], "site_name": site["name"]}
             )
+            await call("ztb_get_cluster", {"cluster_id": clusters[0]["cluster_id"]})
 
         await call("ztb_summarize_alarms")
         await call("ztb_list_alarms", {"limit": 5})
@@ -82,7 +83,9 @@ async def test_every_tool_against_tenant(live_settings):
         policies = (await call("ztb_list_group_policies", {"site_id": site["id"]}))["policies"]
         if policies:
             await call("ztb_get_group_policy", {"policy_id": policies[0]["policy_id"]})
-        await call("ztb_list_group_policy_rules", {"site_id": site["id"]})
+        rules = (await call("ztb_list_group_policy_rules", {"site_id": site["id"]}))["rules"]
+        if rules:
+            await call("ztb_get_group_policy_rule", {"rule_id": rules[0]["rule_id"]})
         groups = (await call("ztb_list_groups", {"limit": 5}))["items"]
         if groups:
             await call("ztb_get_group", {"group_id": groups[0]["group_id"]})

@@ -1,0 +1,66 @@
+"""Requests no write tool may ever send, checked by the write guard before anything goes out.
+
+Kept outside `tools/write/` so the static test that scans write modules for forbidden paths
+(tests/test_write_framework.py) doesn't trip over this list itself.
+
+- Mass or "all" endpoints: they act on every object at once, so one mistake has no bound.
+- Credential-producing, identity and tenant-wide settings endpoints.
+- Machine-to-machine endpoints the gateways or other services call, never an admin.
+"""
+
+from __future__ import annotations
+
+import re
+from urllib.parse import unquote
+
+import httpx
+
+_ANY_METHOD = re.compile(
+    r"api-key-auth|/api/v2/auth/|/pse/certs|terminalsession|password-reset|activation|/broker/"
+    r"|bulkAcknowledgeAll|bulkIgnoreAll|delete/all|removeunusedgroups|/group-policies/import"
+    r"|clearhitcount|/secure-dns|/ClusterGateway/|/api/v3/pub/|bgpstatusall|updateVrrpState"
+    r"|/cluster/ipsec-status|execute-cmd|troubleshoot/publish|bulk-update-tenants-releases"
+    r"|/gwimages/|reset-kibana-credentials|/nsg/secrets|devices/bulk-update|isp-speed-test|cmd-response",
+    re.IGNORECASE,
+)
+# (method, path pattern): the same path may be fine with another method or with an ID.
+_BY_METHOD: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (method, re.compile(pattern, re.IGNORECASE))
+    for method, pattern in (
+        ("DELETE", r"^/api/v[23]/(access/)?groups/?$"),  # every group
+        ("DELETE", r"^/api/v[23]/(access/)?group-policy-rules/?$"),  # every rule of a site/policy
+        ("DELETE", r"^/api/v2/group-policies/?$"),  # every policy
+        ("DELETE", r"^/api/v2/group-policies/bulk/?$"),
+        ("DELETE", r"^/api/v3/Staticroute/config/[^/]+/?$"),  # every static route of a cluster
+        ("PUT", r"^/api/v3/settings/?$"),  # tenant-wide settings, carries API tokens and passwords
+        ("PUT", r"^/api/v2/group-membership/?$"),
+        ("POST", r"/vrrp/vrrpstatus"),  # gateways report their VRRP state here
+    )
+)
+
+
+def forbidden(method: str, path: str) -> str | None:
+    """Why this request must never be sent, or None if it may be."""
+    raw = path.split("?", 1)[0]
+    # Match what will actually be requested: httpx removes dot segments ("/groups/." -> "/groups"),
+    # and a server may decode %2E or %2F. Check every form, so no spelling slips past the list.
+    forms = {
+        raw,
+        httpx.URL("http://ztb" + raw).path,
+        unquote(raw),
+        httpx.URL("http://ztb" + unquote(raw)).path,
+    }
+    for form in sorted(forms):
+        reason = _check(method, form)
+        if reason:
+            return reason
+    return None
+
+
+def _check(method: str, path: str) -> str | None:
+    if _ANY_METHOD.search(path):
+        return f"{path} is a forbidden endpoint for write tools"
+    for denied_method, pattern in _BY_METHOD:
+        if method.upper() == denied_method and pattern.search(path):
+            return f"{method.upper()} {path} is a forbidden (mass, settings or machine-to-machine) request"
+    return None

@@ -6,20 +6,25 @@ Responsibilities:
 - Refresh the token shortly before it expires, and log in again once after a 401.
 - Retry transient failures with backoff. Reads (and idempotent PUT/DELETE) retry 429, 502-504 and
   network errors; POST/PATCH retry only when the server cannot have acted (429, connection not made).
-- Turn HTTP and envelope errors into a single ZTBError type.
+- Turn HTTP and envelope errors into a single ZTBError type. `ZTBError.sent` says whether the request
+  can have reached ZTB, so the write guard can tell "not applied" from "outcome unknown".
+- Derive `tenant_ref`, an opaque hash of the API host and the tenant's customer ID (read from the
+  delegate token's claims), so write plans can prove they target the tenant they were built for.
 
-It never logs or returns the API key or the token.
+It never logs or returns the API key, the token or its claims.
 """
 
 from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import logging
 import ssl
 import time
-from typing import Any
+from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import httpx
 import truststore
@@ -38,14 +43,36 @@ MAX_ATTEMPTS = 3
 TOKEN_REFRESH_MARGIN_S = 60
 
 
-class ZTBError(Exception):
-    """An error returned by (or while talking to) the ZTB API."""
+TenantRefSource = Literal["customer_id", "customer_name", "unavailable"]
 
-    def __init__(self, message: str, *, status: int | None = None, path: str | None = None):
+
+class ZTBError(Exception):
+    """An error returned by (or while talking to) the ZTB API.
+
+    `sent` tells what is known about the request: False means it never reached ZTB (connection not
+    made), True means ZTB answered with this status, None means it may have arrived but no answer
+    came back (read timeout, connection dropped). Together with a 5xx status, None is what the
+    write guard treats as "outcome unknown".
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: int | None = None,
+        path: str | None = None,
+        sent: bool | None = True,
+    ):
         super().__init__(message)
         self.message = message
         self.status = status
         self.path = path
+        self.sent = sent
+
+    @property
+    def outcome_unknown(self) -> bool:
+        """True if a changing request may have been applied although it failed."""
+        return self.sent is None or (self.status is not None and self.status >= 500)
 
     def __str__(self) -> str:
         where = f" ({self.path})" if self.path else ""
@@ -53,15 +80,42 @@ class ZTBError(Exception):
         return f"{code}{self.message}{where}"
 
 
-def _jwt_expiry(token: str) -> float | None:
-    """Return the `exp` claim of a JWT (unverified), or None if it isn't a readable JWT."""
+def _jwt_claims(token: str) -> dict[str, Any]:
+    """The payload of a JWT, decoded without verification ({} if it isn't a readable JWT).
+
+    Only used to read `exp` and `customer_id`; the claims are never logged or returned.
+    """
     try:
         payload = token.split(".")[1]
         payload += "=" * (-len(payload) % 4)
-        exp = json.loads(base64.urlsafe_b64decode(payload)).get("exp")
+        claims = json.loads(base64.urlsafe_b64decode(payload))
+    except (IndexError, ValueError, AttributeError, TypeError):
+        return {}
+    return claims if isinstance(claims, dict) else {}
+
+
+def _jwt_expiry(token: str) -> float | None:
+    """Return the `exp` claim of a JWT (unverified), or None if it isn't a readable JWT."""
+    exp = _jwt_claims(token).get("exp")
+    try:
         return float(exp) if exp is not None else None
-    except (IndexError, ValueError, AttributeError):
+    except (TypeError, ValueError):
         return None
+
+
+def api_host(api_url: str) -> str:
+    """The normalized host (lowercase, plus a non-default port) of the API URL."""
+    parts = urlsplit(api_url)
+    host = (parts.hostname or "").lower()
+    if parts.port and parts.port not in (80, 443):
+        host += f":{parts.port}"
+    return host
+
+
+def tenant_ref_for(api_url: str, value: str) -> str:
+    """Opaque, stable tenant reference: "t_" + 16 hex chars of sha256(host NUL value)."""
+    digest = hashlib.sha256(f"{api_host(api_url)}\0{value}".encode()).hexdigest()
+    return "t_" + digest[:16]
 
 
 def tls_verify(settings: Settings) -> ssl.SSLContext | bool:
@@ -119,6 +173,8 @@ class ZTBClient:
         self._token_expiry: float | None = None
         self._login_lock = asyncio.Lock()
         self.customer_name: str | None = None
+        self.tenant_ref: str | None = None
+        self.tenant_ref_source: TenantRefSource = "unavailable"
 
     async def __aenter__(self) -> ZTBClient:
         return self
@@ -163,7 +219,24 @@ class ZTBClient:
             self._token = token
             self._token_expiry = _jwt_expiry(token)
             self.customer_name = result.get("customer_name")
+            self._set_tenant_ref(token)
             logger.info("Logged in to ZTB (customer=%s)", self.customer_name)
+
+    def _set_tenant_ref(self, token: str) -> None:
+        # GET /api/v2/Customer/config would also give customer_id, but it returns 403 for API-key
+        # tokens (and carries infrastructure credentials), so the delegate token's claim is used.
+        claims = _jwt_claims(token)
+        customer_id = claims.get("customer_id")
+        name = self.customer_name or claims.get("customer_name")
+        if customer_id not in (None, ""):
+            self.tenant_ref = tenant_ref_for(self._settings.api_url, str(customer_id))
+            self.tenant_ref_source = "customer_id"
+        elif name:
+            self.tenant_ref = tenant_ref_for(self._settings.api_url, f"name:{name}")
+            self.tenant_ref_source = "customer_name"
+        else:
+            self.tenant_ref = None
+            self.tenant_ref_source = "unavailable"
 
     # ---- requests -----------------------------------------------------------------------
 
@@ -183,6 +256,9 @@ class ZTBClient:
         """
         idempotent = method in IDEMPOTENT_METHODS if safe_to_repeat is None else safe_to_repeat
         retry_statuses = RETRY_STATUSES if idempotent else {429}
+        # True once an earlier attempt may have reached ZTB (5xx, read timeout): the final answer
+        # then no longer says whether the change was applied (a resend may get "not found").
+        earlier_unknown = False
         for attempt in range(1, MAX_ATTEMPTS + 1):
             headers = {}
             if authenticated:
@@ -190,12 +266,17 @@ class ZTBClient:
             try:
                 response = await self._http.request(method, path, headers=headers, **kwargs)
             except httpx.TransportError as exc:
-                retryable = idempotent or isinstance(exc, _NOT_SENT_ERRORS)
+                not_sent = isinstance(exc, _NOT_SENT_ERRORS)
+                retryable = idempotent or not_sent
                 if attempt == MAX_ATTEMPTS or not retryable:
-                    raise ZTBError(f"Could not reach the ZTB API: {exc}", path=path) from exc
+                    sent = False if not_sent and not earlier_unknown else None
+                    raise ZTBError(f"Could not reach the ZTB API: {exc}", path=path, sent=sent) from exc
+                earlier_unknown = earlier_unknown or not not_sent
                 await asyncio.sleep(0.5 * 2 ** (attempt - 1))
                 continue
+            response.extensions["ztb_earlier_attempt_unknown"] = earlier_unknown
             if response.status_code in retry_statuses and attempt < MAX_ATTEMPTS:
+                earlier_unknown = earlier_unknown or response.status_code >= 500
                 retry_after = response.headers.get("retry-after", "")
                 delay = float(retry_after) if retry_after.isdigit() else 0.5 * 2 ** (attempt - 1)
                 await asyncio.sleep(min(delay, 10))
@@ -205,14 +286,22 @@ class ZTBClient:
 
     async def request(self, method: str, path: str, **kwargs: Any) -> Any:
         """Make an authenticated request and return the decoded JSON body."""
-        await self.login()
+        try:
+            await self.login()
+        except ZTBError as exc:
+            exc.sent = False  # the request itself was never sent
+            raise
         response = await self._send(method, path, **kwargs)
+        earlier_unknown = bool(response.extensions.get("ztb_earlier_attempt_unknown"))
         if response.status_code == 401:
             await self.login(force=True)
             response = await self._send(method, path, **kwargs)
+            earlier_unknown = earlier_unknown or bool(response.extensions.get("ztb_earlier_attempt_unknown"))
+        # An earlier attempt may have been applied, so an error now doesn't mean "nothing changed".
+        sent: bool | None = None if earlier_unknown else True
 
         if response.status_code >= 400:
-            raise ZTBError(_error_message(response), status=response.status_code, path=path)
+            raise ZTBError(_error_message(response), status=response.status_code, path=path, sent=sent)
         if not response.content:
             return None
         try:
@@ -227,7 +316,7 @@ class ZTBClient:
             status = body.get("statusCode")
             if isinstance(status, int) and status >= 400:
                 message = str(body.get("message") or body.get("detail") or "").strip() or "error"
-                raise ZTBError(message, status=status, path=path)
+                raise ZTBError(message, status=status, path=path, sent=sent)
         return body
 
     async def get(self, path: str, params: dict[str, Any] | None = None) -> Any:
@@ -242,8 +331,14 @@ class ZTBClient:
         *,
         json: Any = None,
         params: dict[str, Any] | None = None,
+        safe_to_repeat: bool = False,
     ) -> Any:
-        """Send a changing request (POST, PUT, PATCH, DELETE). Only write tools call this."""
+        """Send a changing request (POST, PUT, PATCH, DELETE). Only `tools/write/_guard.py` calls this.
+
+        It is retried after a 502-504 or a lost response only if `safe_to_repeat` (the plan says that
+        sending it twice has the same effect as once). Otherwise only failures that prove ZTB never
+        acted (429, connection not made) are retried.
+        """
         method = method.upper()
         if method not in WRITE_METHODS:
             raise ValueError(f"not a write method: {method}")
@@ -252,4 +347,4 @@ class ZTBClient:
             kwargs["json"] = json
         if params:
             kwargs["params"] = {k: v for k, v in params.items() if v is not None}
-        return await self.request(method, path, **kwargs)
+        return await self.request(method, path, safe_to_repeat=safe_to_repeat, **kwargs)

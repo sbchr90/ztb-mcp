@@ -45,7 +45,7 @@ async def test_image_serves_read_only_tools_over_stdio():
     )
     async with Client(params) as client:
         tools = (await client.list_tools()).tools
-    assert len(tools) == 34
+    assert len(tools) == 35
     assert all(t.name.startswith("ztb_") and t.annotations.read_only_hint for t in tools)
 
 

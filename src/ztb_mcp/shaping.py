@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any, TypedDict
+from typing import Any, NotRequired, TypedDict
 
 DEFAULT_LIMIT = 50
 MAX_LIMIT = 200
@@ -97,6 +97,7 @@ class ListResult(TypedDict):
     page: int
     limit: int
     has_more: bool
+    warnings: NotRequired[list[str]]
 
 
 def list_result(

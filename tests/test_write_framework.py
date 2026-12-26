@@ -1,5 +1,8 @@
 """The safety rails around write tools: gating, confirmation, dry run, audit, retries, denylist."""
 
+import ast
+import io
+import json
 import logging
 import re
 from pathlib import Path
@@ -10,10 +13,11 @@ from mcp import Client
 from mcp.types import ElicitResult
 
 from ztb_mcp.client import ZTBClient, ZTBError
-from ztb_mcp.server import build_server
-from ztb_mcp.tools.write import ALL_TOOLS, GROUPS, MODULES, resolve
+from ztb_mcp.server import build_server, configure_audit_logging
+from ztb_mcp.tools.write import ALL_TOOLS, GROUPS, KNOWN_GROUPS, MODULES, resolve
 
-TOOLS_DIR = Path(__file__).resolve().parent.parent / "src" / "ztb_mcp" / "tools"
+SRC_DIR = Path(__file__).resolve().parent.parent / "src" / "ztb_mcp"
+TOOLS_DIR = SRC_DIR / "tools"
 ACTIVE_ALARMS = {
     "result": {
         "alarms": [
@@ -236,16 +240,45 @@ async def test_api_rejection_is_reported_as_not_applied(settings, api, transport
     assert "nothing was changed" in result.content[0].text
 
 
-async def test_audit_log_has_targets_but_no_body(settings, api, transport, caplog):
+async def test_audit_event_is_structured_json_without_body(settings, api, transport, caplog):
     api.get("/api/v2/alarm").respond(json=ACTIVE_ALARMS)
     api.patch("/api/v2/alarm/bulkAcknowledge").respond(json={"statusCode": 200})
     with caplog.at_level(logging.INFO, logger="ztb_mcp.audit"):
-        await call_write(settings, transport, "ztb_acknowledge_alarms", {"alarm_ids": [7]})
+        result = await call_write(settings, transport, "ztb_acknowledge_alarms", {"alarm_ids": [7]})
     (line,) = [r.getMessage() for r in caplog.records if r.name == "ztb_mcp.audit"]
-    assert "tool=ztb_acknowledge_alarms" in line
-    assert "targets=[7]" in line
-    assert "outcome=applied" in line
-    assert "action_taken" not in line
+    event = json.loads(line)
+    out = result.structured_content
+    assert event["event"] == "ztb_write" and event["tool"] == "ztb_acknowledge_alarms"
+    assert event["targets"] == [7]
+    assert event["phase"] == "accepted"
+    assert event["operation_id"] == out["operation_id"] and event["plan_id"] == out["plan_id"]
+    assert event["tenant_ref"] == out["tenant_ref"] and event["tenant_ref"].startswith("t_")
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", event["ts"])
+    assert "action_taken" not in line and "body" not in event and "Uplink" not in line
+
+
+async def test_audit_events_are_not_silenced_by_log_level(settings, api, transport):
+    api.get("/api/v2/alarm").respond(json=ACTIVE_ALARMS)
+    write = api.delete("/api/v2/alarm/bulkIgnore").respond(json={"statusCode": 200})
+    audit, root = logging.getLogger("ztb_mcp.audit"), logging.getLogger()
+    saved = (audit.handlers[:], audit.level, audit.propagate, root.level)
+    stream = io.StringIO()
+    try:
+        root.setLevel(logging.WARNING)  # what --log-level WARNING does
+        configure_audit_logging(stream)
+        await call_write(settings, transport, "ztb_ignore_alarms", {"alarm_ids": [7], "dry_run": True})
+        await call_write(
+            settings, transport, "ztb_ignore_alarms", {"alarm_ids": [7]}, elicitation=answer("decline")
+        )
+    finally:
+        audit.handlers, audit.level, audit.propagate = saved[0], saved[1], saved[2]
+        root.setLevel(saved[3])
+    events = [json.loads(line) for line in stream.getvalue().splitlines()]
+    assert [e["phase"] for e in events] == ["preview", "cancelled"]
+    assert all(
+        {"ts", "operation_id", "tenant_ref", "plan_id", "phase", "targets"} <= e.keys() for e in events
+    )
+    assert not write.called
 
 
 # ---- retries: a POST/PATCH that may have reached ZTB is never resent --------------------------------
@@ -277,12 +310,43 @@ async def test_post_is_retried_when_it_never_reached_the_server(settings, api, m
     assert route.call_count == 2
 
 
-async def test_put_and_delete_are_retried_on_502(settings, api, monkeypatch):
+@pytest.mark.parametrize("method", ["PUT", "DELETE"])
+async def test_put_and_delete_are_retried_on_502_only_if_safe_to_repeat(settings, api, monkeypatch, method):
     monkeypatch.setattr("ztb_mcp.client.asyncio.sleep", _no_sleep)
-    route = api.put("/api/v3/x").mock(side_effect=[httpx.Response(502), httpx.Response(200, json={})])
+    route = api.route(method=method, path="/api/v3/x").mock(
+        side_effect=[httpx.Response(502), httpx.Response(200, json={})]
+    )
     async with ZTBClient(settings) as client:
-        await client.write("PUT", "/api/v3/x", json={})
+        await client.write(method, "/api/v3/x", json={}, safe_to_repeat=True)
     assert route.call_count == 2
+
+
+@pytest.mark.parametrize("method", ["PUT", "DELETE"])
+async def test_put_and_delete_are_not_retried_by_default(settings, api, monkeypatch, method):
+    monkeypatch.setattr("ztb_mcp.client.asyncio.sleep", _no_sleep)
+    route = api.route(method=method, path="/api/v3/x").mock(side_effect=httpx.ReadTimeout("slow"))
+    async with ZTBClient(settings) as client:
+        with pytest.raises(ZTBError) as info:
+            await client.write(method, "/api/v3/x", json={})
+    assert route.call_count == 1
+    assert info.value.sent is None and info.value.outcome_unknown
+
+
+async def test_error_says_whether_the_request_was_sent(settings, api, monkeypatch):
+    monkeypatch.setattr("ztb_mcp.client.asyncio.sleep", _no_sleep)
+    api.post("/api/v3/refused").mock(side_effect=httpx.ConnectError("refused"))
+    api.post("/api/v3/rejected").respond(400, json={"message": "bad"})
+    api.post("/api/v3/broken").respond(502)
+    async with ZTBClient(settings) as client:
+        with pytest.raises(ZTBError) as refused:
+            await client.write("POST", "/api/v3/refused", json={})
+        with pytest.raises(ZTBError) as rejected:
+            await client.write("POST", "/api/v3/rejected", json={})
+        with pytest.raises(ZTBError) as broken:
+            await client.write("POST", "/api/v3/broken", json={})
+    assert refused.value.sent is False and not refused.value.outcome_unknown
+    assert rejected.value.sent is True and not rejected.value.outcome_unknown
+    assert broken.value.outcome_unknown
 
 
 async def test_login_is_still_retried_on_502(settings, api, monkeypatch):
@@ -315,7 +379,48 @@ def test_read_modules_never_write():
         assert not re.search(r"\.request\(\s*\"(POST|PUT|PATCH|DELETE)", source), path.name
 
 
+def test_only_the_guard_calls_client_write():
+    """Every mutation goes through _guard.execute(): no other module may call write() or send a
+    changing request any other way."""
+    for path in SRC_DIR.rglob("*.py"):
+        rel = path.relative_to(SRC_DIR).as_posix()
+        source = path.read_text()
+        if rel != "tools/write/_guard.py":
+            assert not re.search(r"\.write\(", source), rel
+        if rel != "client.py":
+            assert "._send(" not in source and "_http." not in source, rel
+            assert not re.search(r"\.request\(\s*[\"'](POST|PUT|PATCH|DELETE)", source, re.I), rel
+
+
+def test_write_tool_bodies_only_call_execute():
+    for module in MODULES:
+        tree = ast.parse(Path(module.__file__).read_text())
+        tools = [
+            n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef) and n.name.startswith("ztb_")
+        ]
+        assert {t.name for t in tools} == set(module.TOOLS)
+        for fn in tools:
+            body = [n for n in fn.body if not (isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant))]
+            assert len(body) == 1 and isinstance(body[0], ast.Return), fn.name
+            call = body[0].value
+            assert isinstance(call, ast.Await) and isinstance(call.value, ast.Call), fn.name
+            assert getattr(call.value.func, "id", None) == "execute", fn.name
+            args = [getattr(a, "id", None) for a in call.value.args]
+            assert args == ["ctx", "options", "plan", "answer", "dry_run", "expected_plan_id"], fn.name
+
+
+def test_groups_registry():
+    for module in MODULES:
+        assert module.GROUP in KNOWN_GROUPS
+        assert module.TOOLS, f"group {module.GROUP} has no tools and must not be registered"
+    assert set(GROUPS) <= set(KNOWN_GROUPS)
+    for group in set(KNOWN_GROUPS) - set(GROUPS):
+        with pytest.raises(ValueError, match="no tools yet"):
+            resolve(group)
+
+
 FORBIDDEN_IN_WRITE_TOOLS = (
+    # credentials, identity and machine-to-machine endpoints
     "api-key-auth",
     "/api/v2/auth/",
     "/pse/certs",
@@ -332,6 +437,24 @@ FORBIDDEN_IN_WRITE_TOOLS = (
     "isp-speed-test",
     "cmd-response",
     "/ack",
+    # mass actions and imports
+    "removeunusedgroups",
+    "group-policies/import",
+    "clearhitcount",
+    # tenant-wide settings and identity
+    '/api/v3/settings"',
+    "secure-dns",
+    "ClusterGateway",
+    "/api/v3/pub/",
+    "reset-kibana-credentials",
+    # machine-to-machine and release distribution
+    "bgpstatusall",
+    "updateVrrpState",
+    "ipsec-status",
+    "execute-cmd",
+    "troubleshoot/publish",
+    "bulk-update-tenants-releases",
+    "gwimages",
 )
 
 

@@ -1,4 +1,33 @@
+import httpx
+
 from tests.conftest import GW_ID, SITE_ID, query
+
+OTHER_SITE = "33333333-3333-3333-3333-333333333333"
+
+
+def _sites(*rows):
+    return {"result": {"count": len(rows), "rows": list(rows)}}
+
+
+def _site(site_id=SITE_ID, name="branch-1", clusters=(7,)):
+    return {"id": site_id, "name": name, "clusters": [{"cluster_id": c} for c in clusters]}
+
+
+def _paged(pages, count=None):
+    """A respx side effect serving `pages[n]` for page=n (0-based), [] past the end."""
+
+    def respond(request):
+        n = int(request.url.params.get("page", 0))
+        rows = pages[n] if n < len(pages) else []
+        total = count if count is not None else sum(len(p) for p in pages)
+        return httpx.Response(200, json={"result": {"count": total, "rows": rows}})
+
+    return respond
+
+
+def _vrrp(api, cid=7):
+    api.get(f"/api/v3/vrrp/vrrpstatus/{cid}").respond(json={"status": "master"})
+    api.get(f"/api/v3/vrrp/config/{cid}").respond(json={"result": {"priority": 254}})
 
 
 def _not_configured(api, cid=7):
@@ -38,19 +67,40 @@ async def test_routing_status_redacts_bgp_psk(api, call):
     assert "do-not-leak" not in result.content[0].text
 
 
-async def test_routing_status_surfaces_real_errors(api, call):
+async def test_routing_status_reports_a_failing_section_without_failing(api, call):
     _not_configured(api)
     api.get("/api/v3/Bgp/bgpstatus/7").respond(500, json={"message": "boom"})
+    api.get("/api/v3/Bgp/config/7").respond(500, json={"message": "boom too"})
     result = await call("ztb_get_routing_status", {"cluster_id": 7})
-    assert result.is_error and "boom" in result.content[0].text
+    assert not result.is_error
+    out = result.structured_content
+    assert out["bgp"] == {"availability": "unavailable"}
+    assert out["ospf"] == {"configured": False}  # the other sections are still answered
+    assert out["availability"] == {
+        "bgp_status": "unavailable",
+        "bgp_peers": "unavailable",
+        "site_to_site_bgp_peers": "empty",
+        "ospf": "not_configured",
+        "site_to_site_vpn": "ok",
+    }
+    assert "boom" in out["errors"]["bgp_status"]
+
+
+async def test_missing_route_is_unsupported(api, call):
+    _not_configured(api)
+    api.get("/api/v3/Ospf/config/7").respond(404, text="404 page not found")
+    out = (await call("ztb_get_routing_status", {"cluster_id": 7})).structured_content
+    assert out["availability"]["ospf"] == "unsupported"
+    assert out["ospf"] == {"availability": "unsupported"}
 
 
 async def test_ha_status_lists_cluster_members_and_redacts_password(api, call):
+    api.get("/api/v2/Site/").respond(json=_sites(_site()))
     api.get("/api/v3/vrrp/vrrpstatus/7").respond(json={"status": "master"})
     api.get("/api/v3/vrrp/config/7").respond(
         json={"result": {"priority": 254, "authentication_password": "pw", "authentication_type": "PASS"}}
     )
-    api.get("/api/v2/Gateway/").respond(
+    gateways = api.get("/api/v2/Gateway/").respond(
         json={
             "result": {
                 "rows": [
@@ -61,9 +111,75 @@ async def test_ha_status_lists_cluster_members_and_redacts_password(api, call):
         }
     )
     out = (await call("ztb_get_ha_status", {"cluster_id": 7})).structured_content
+    assert query(gateways) == {"siteID": SITE_ID, "page": "0", "limit": "200"}  # scoped to the site
     assert out["vrrp_status"] == "master"
     assert out["vrrp"] == {"configured": True, "priority": 254, "authentication_type": "PASS"}
     assert out["gateways"] == [{"gateway_id": GW_ID, "vrrp_state": "master"}]
+    assert out["meta"]["complete"] is True and out["meta"]["retrieved_at"].endswith("Z")
+    assert out["availability"] == {"vrrp_status": "ok", "vrrp_config": "ok"}
+
+
+async def test_ha_status_finds_members_past_the_first_200_gateways(api, call):
+    api.get("/api/v2/Site/").respond(json=_sites(_site()))
+    _vrrp(api)
+    filler = [{"gateway_id": f"gw-{i}", "cluster_id": 8} for i in range(200)]
+    late = [
+        {
+            "gateway_id": "gw-a",
+            "cluster_id": 7,
+            "vrrp_state": "master",
+            "last_poll_updated": "2026-12-25T10:05:00Z",
+        },
+        {
+            "gateway_id": "gw-b",
+            "cluster_id": 7,
+            "vrrp_state": "backup",
+            "last_poll_updated": "2026-12-25T10:01:00Z",
+        },
+    ]
+    gateways = api.get("/api/v2/Gateway/").mock(side_effect=_paged([filler, late]))
+    out = (await call("ztb_get_ha_status", {"cluster_id": 7})).structured_content
+    assert [query(gateways, n)["page"] for n in range(gateways.call_count)] == ["0", "1"]
+    assert [g["gateway_id"] for g in out["gateways"]] == ["gw-a", "gw-b"]
+    assert out["gateway_count"] == 2
+    assert out["meta"]["complete"] is True
+    assert out["meta"]["source_time"] == "2026-12-25T10:01:00Z"  # the oldest observation
+
+
+async def test_ha_status_rejects_an_unknown_cluster(api, call):
+    api.get("/api/v2/Site/").respond(json=_sites(_site(clusters=(8,))))
+    _vrrp(api, 7)
+    gateways = api.get("/api/v2/Gateway/").respond(json={"result": {"rows": []}})
+    result = await call("ztb_get_ha_status", {"cluster_id": 7})
+    assert result.is_error and "not found" in result.content[0].text
+    assert not gateways.called
+
+
+async def test_ha_status_flags_a_cluster_listed_under_two_sites(api, call):
+    api.get("/api/v2/Site/").respond(json=_sites(_site(), _site(OTHER_SITE, "branch-2")))
+    _vrrp(api)
+    gateways = api.get("/api/v2/Gateway/").respond(
+        json={"result": {"count": 1, "rows": [{"gateway_id": GW_ID, "cluster_id": 7}]}}
+    )
+    out = (await call("ztb_get_ha_status", {"cluster_id": 7})).structured_content
+    assert sorted(query(gateways, n)["siteID"] for n in range(2)) == sorted([SITE_ID, OTHER_SITE])
+    assert out["gateway_count"] == 1  # the same gateway from both reads counts once
+    assert out["meta"]["complete"] is False
+    assert any("listed under 2 sites" in w for w in out["warnings"])
+
+
+async def test_ha_status_detects_a_site_list_that_ignores_paging(api, call):
+    rows = [_site(f"00000000-0000-0000-0000-{i:012d}", f"s{i}", (1000 + i,)) for i in range(200)]
+    sites = api.get("/api/v2/Site/").respond(json={"result": {"count": 400, "rows": rows}})
+    _vrrp(api, 1005)
+    api.get("/api/v2/Gateway/").respond(
+        json={"result": {"count": 1, "rows": [{"gateway_id": GW_ID, "cluster_id": 1005}]}}
+    )
+    out = (await call("ztb_get_ha_status", {"cluster_id": 1005})).structured_content
+    assert sites.call_count == 2  # page 1 repeated page 0: stop instead of reading 50 pages
+    assert out["gateway_count"] == 1
+    assert out["meta"]["complete"] is False
+    assert any("repeated_page" in w for w in out["warnings"])
 
 
 async def test_tunnel_status_queries_ipsec_per_cluster(api, call):
@@ -124,3 +240,18 @@ async def test_tunnel_status_parses_ipsec_text(api, call):
         await call("ztb_get_tunnel_status", {"site_id": SITE_ID, "include_raw": True})
     ).structured_content
     assert with_raw["ipsec"][0]["tunnels"][0]["raw_status"] == ONE_SA
+
+
+async def test_tunnel_status_reports_a_failing_cluster_section(api, call):
+    api.get(f"/api/v2/Site/siteByID/{SITE_ID}").respond(
+        json={"result": {"name": "b1", "clusters": [{"cluster_id": 7}, {"cluster_id": 8}]}}
+    )
+    api.get(f"/api/v3/Gateway/dtls/stats/{SITE_ID}").respond(json={"result": []})
+    api.get("/api/v2/cluster/ipsec-status", params={"cluster_id": "7"}).respond(500, json={"message": "boom"})
+    api.get("/api/v2/cluster/ipsec-status", params={"cluster_id": "8"}).respond(
+        json={"tun_status": [{"child_sa_status": "Established"}]}
+    )
+    out = (await call("ztb_get_tunnel_status", {"site_id": SITE_ID})).structured_content
+    assert out["availability"] == {"dtls": "empty", "ipsec_cluster_7": "unavailable", "ipsec_cluster_8": "ok"}
+    assert out["ipsec"][0] == {"cluster_id": 7, "tunnels": [], "availability": "unavailable"}
+    assert out["ipsec"][1]["tunnels"] == [{"child_sa_status": "Established"}]

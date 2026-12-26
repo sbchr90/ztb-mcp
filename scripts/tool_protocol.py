@@ -95,6 +95,7 @@ async def exercise(rec: Recorder) -> None:
         await rec.call(
             "ztb_get_cluster", {"cluster_name": clusters[0]["cluster_name"], "site_name": site["name"]}
         )
+        await rec.call("ztb_get_cluster", {"cluster_id": clusters[0]["cluster_id"]})
     if site_gws:
         gw = next((g for g in site_gws if g.get("vrrp_state") == "master"), site_gws[0])
         await rec.call("ztb_get_gateway", {"gateway_name": gw["gateway_name"]})
@@ -124,7 +125,9 @@ async def exercise(rec: Recorder) -> None:
     policies = (await rec.call("ztb_list_group_policies", {"site_id": site["id"]}))["policies"]
     if policies:
         await rec.call("ztb_get_group_policy", {"policy_id": policies[0]["policy_id"]})
-    await rec.call("ztb_list_group_policy_rules", {"site_id": site["id"]})
+    rules = (await rec.call("ztb_list_group_policy_rules", {"site_id": site["id"]}))["rules"]
+    if rules:
+        await rec.call("ztb_get_group_policy_rule", {"rule_id": rules[0]["rule_id"]})
     groups = (await rec.call("ztb_list_groups", {"site_id": site["id"], "limit": 5}))["items"]
     if groups:
         await rec.call("ztb_get_group", {"group_id": groups[0]["group_id"]})
