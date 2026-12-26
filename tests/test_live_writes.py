@@ -32,7 +32,11 @@ MEMBERS, ADDED = ["192.0.2.0/24"], ["198.51.100.0/24"]
 LEAK = re.compile(
     r'"[^"]*(token|secret|passw|api_?key|private_?key|activation_link|psk|wireguard[^"]*key)[^"]*"\s*:', re.I
 )
-VOLATILE = re.compile(r"(hit_?count|hits|updated_at|last_\w*|uptime|\w*_seen|retrieved_at)$", re.I)
+# sequence_number is a slot in the whole site's order: a new policy shifts every later one by one
+# (lab-verified), so neighbours are compared by their order, not their numbers.
+VOLATILE = re.compile(
+    r"(hit_?count|hits|updated_at|last_\w*|uptime|\w*_seen|retrieved_at|sequence_number)$", re.I
+)
 NTP_KEYS = re.compile(r"ntp", re.I)
 
 
@@ -68,6 +72,25 @@ def neighbours(listing: dict[str, Any], exclude: Any = None) -> list[Any]:
         for p in listing.get("policies") or []
         if p.get("policy_id") != exclude
     ]
+
+
+def changed_fields(before: dict[str, Any], after: dict[str, Any], exclude: Any) -> str:
+    """Which policy IDs and field names differ (names only, no values: the output is tenant data)."""
+    old = {p[0]: p for p in neighbours(before)}
+    new = {p[0]: p for p in neighbours(after, exclude=exclude)}
+    out = []
+    if list(old) != list(new):
+        out.append("order or set of policies differs")
+    for pid in old.keys() & new.keys():
+        rules_old, rules_new = old[pid][2] or [], new[pid][2] or []
+        for a, b in zip(rules_old, rules_new, strict=False):
+            if isinstance(a, dict) and isinstance(b, dict):
+                keys = sorted(k for k in a.keys() | b.keys() if a.get(k) != b.get(k))
+                if keys:
+                    out.append(f"policy {pid}: {', '.join(keys)}")
+        if old[pid][1] != new[pid][1] or len(rules_old) != len(rules_new):
+            out.append(f"policy {pid}: name or rule count")
+    return "; ".join(out) or "unknown"
 
 
 async def test_lab_writes(lab):
@@ -148,7 +171,7 @@ async def _group_and_policy(call, site_id: str) -> None:
 
         after = await call("ztb_list_group_policies", {"site_id": site_id})
         assert neighbours(after, exclude=policy_id) == neighbours(before), (
-            "other policies or their order changed"
+            "other policies or their order changed: " + changed_fields(before, after, policy_id)
         )
     finally:
         if policy_id is None:  # created but not confirmed: find it by its unique test name

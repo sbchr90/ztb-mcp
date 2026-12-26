@@ -159,11 +159,10 @@ uv run ztb-mcp --enable-write-tools ztb_acknowledge_alarms,ztb_snooze_policy_rec
 | | `ztb_approve_group_recommendation` | Push a recommended allow group to ZTB | yes |
 | | `ztb_reject_group_recommendation` | Dismiss a group recommendation permanently | yes |
 | `groups` | `ztb_create_group` | Create a network, MAC or L4 port group (members validated, name must be free) | yes |
-| | `ztb_update_group` | Add, remove or replace a user group's members, or rename it; lists the policies it affects | yes |
+| | `ztb_update_group` | Add, remove or replace a user group's members (ZTB doesn't allow renaming); lists the policies it affects | yes |
 | | `ztb_delete_group` | Delete a user group no policy references | yes |
-| `policies` | `ztb_create_group_policy` | Create a site user policy (one rule) at the top, bottom, or before/after another policy | yes |
-| | `ztb_update_group_policy` | Change a policy's name, description or logging flags; its rule is sent back unchanged | yes |
-| | `ztb_create_group_policy_rule` | Add a rule to a user policy | yes |
+| `policies` | `ztb_create_group_policy` | Create a site user policy (one rule) at the top, bottom, or before/after another policy, active at the Ransomware Kill Switch levels you pick (default green) | yes |
+| | `ztb_update_group_policy` | Change a policy's name, description or logging flags; its rule is sent back unchanged (ZTB gives it a new rule ID) | yes |
 | | `ztb_update_group_policy_rule` | Change a rule's action, groups, negation flags or logging | yes |
 | | `ztb_reorder_group_policies` | Put a site's user policies in a new order | yes |
 | | `ztb_delete_group_policy` | Delete a user policy and its rules | yes |
@@ -171,10 +170,9 @@ uv run ztb-mcp --enable-write-tools ztb_acknowledge_alarms,ztb_snooze_policy_rec
 | | `ztb_update_site_settings` | Change a site's display name, DNS servers, DNS over HTTPS or DNS-proxy dynamic DNS | yes |
 | | `ztb_update_dns_settings` | Set the DNS servers of a site or of one network (VLAN) | yes |
 | | `ztb_update_network_dhcp` | Change a network's DHCP service or DHCP profile | yes |
-| | `ztb_add_dhcp_reservations` | Add fixed DHCP addresses (IP + MAC) to a network | yes |
 | | `ztb_update_interface_monitoring` | Change a gateway interface's WAN monitoring probe and retries | yes |
 
-Group and policy tools only touch objects you own: user groups of type network, MAC or L4 port, and site user policies that aren't part of a policy module, a template, the Policy Recommender or a shadow policy. Everything else is refused with a blocker. Policy tools take an explicit `"any"` for a wildcard group (source and destination have no default), refuse an exact duplicate of an existing rule, and add two labelled extras to the preview: a **prediction (local)** of rules the new one would shadow or be shadowed by (groups compared by ID, not by members), and ZTB's own **server validation** (`policychecker`) of the site as it is now. Cluster-level DNS isn't offered: ZTB changes it only through the full cluster update, which also carries HA switchover and upgrade settings.
+Group and policy tools only touch objects you own: user groups of type network, MAC or L4 port, and site user policies that aren't part of a policy module, a template, the Policy Recommender or a shadow policy. Everything else is refused with a blocker. Policy tools take an explicit `"any"` for a wildcard group (source and destination have no default; there it means ZTB's built-in `System-Allow-All-Group`, as in ZTB's own policies), refuse an exact duplicate of an existing rule, and add two labelled extras to the preview: a **prediction (local)** of rules the new one would shadow or be shadowed by (groups compared by ID, not by members), and ZTB's own **server validation** (`policychecker`) of the site as it is now. Cluster-level DNS isn't offered: ZTB changes it only through the full cluster update, which also carries HA switchover and upgrade settings. Two more things are deliberately missing: adding a rule to an existing policy (ZTB evaluates each extra rule in its own slot of the site's order, so it can land ahead of other policies; create another policy instead) and DHCP reservations (ZTB can add them but not remove them, and doesn't read them back).
 
 How they protect your tenant:
 - **Confirmation by you, not the model.** Impactful tools show a confirmation prompt (MCP *elicitation*) before anything is sent. The server builds it from a fresh read of the affected objects, plus the exact request and its plan ID. If you decline, nothing changes and the tool tells the agent not to retry. After you confirm, the server reads the objects again and sends nothing if they changed while you were reading.

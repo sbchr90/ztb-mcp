@@ -19,7 +19,10 @@ GROUP = {
     "is_recommended": False,
     "is_deleted": False,
     "shadow_grpid": "",
-    "member_attributes": {"ip_prefix": ["10.0.0.0/24", "10.0.1.5/32"], "ip_prefix_local": ["10.0.0.0/24"]},
+    "member_attributes": {
+        "ip_prefix": ["10.0.0.0/24", "10.0.1.5/32"],
+        "ip_prefix_local": ["10.0.0.0/24", "10.0.1.5/32"],
+    },
     "members": None,
     "updated_at": "2026-01-01T00:00:00Z",
     "secret_key": "s3cr3t-value",
@@ -27,6 +30,16 @@ GROUP = {
 ROW = {**GROUP, "members_count": 2, "policy_count": 0}
 REFS = {"result": [{"type": "group", "policies": [{"policy_id": 7, "name": "allow-web", "description": ""}]}]}
 NO_REFS = {"result": []}
+TWIN = {"network": "ip_prefix_local", "mac": "macs_local"}
+
+
+def attrs(group_type, members):
+    """member_attributes as ZTB stores them: network and MAC groups carry an equal twin key."""
+    key = {"network": "ip_prefix", "mac": "macs", "l4port": "port_group"}[group_type]
+    out = {key: members}
+    if group_type in TWIN:
+        out[TWIN[group_type]] = members
+    return out
 
 
 async def run(settings, transport, name, args, **kw):
@@ -76,7 +89,14 @@ async def test_create_group_sends_validated_members_and_reads_back(
     lookup = api.get("/api/v2/groups/name/web-servers").mock(
         side_effect=lambda r: (
             httpx.Response(
-                200, json={"result": {"group_id": 77, "type": group_type, "member_attributes": {key: stored}}}
+                200,
+                json={
+                    "result": {
+                        "group_id": 77,
+                        "type": group_type,
+                        "member_attributes": attrs(group_type, stored),
+                    }
+                },
             )
             if create.called
             else httpx.Response(404, json={"message": "not found"})
@@ -98,7 +118,7 @@ async def test_create_group_sends_validated_members_and_reads_back(
         "name": "web-servers",
         "display_name": "web-servers",
         "type": group_type,
-        "member_attributes": {key: stored},
+        "member_attributes": attrs(group_type, stored),
     }
     assert create.call_count == 1 and not others.called
     assert out["evidence"]["group_id"] == 77 and out["evidence"]["persisted"] is True
@@ -196,8 +216,7 @@ async def test_create_group_dry_run_sends_nothing(settings, api, transport):
         )
     ).structured_content
     assert out["status"] == "dry_run" and out["phase"] == "preview"
-    assert out["request"]["body"]["member_attributes"] == {"ip_prefix": ["10.0.0.0/24"]}
-    assert any("ip_prefix_local" in w for w in out["warnings"])
+    assert out["request"]["body"]["member_attributes"] == attrs("network", ["10.0.0.0/24"])
     assert not others.called and not ask.messages
 
 
@@ -211,7 +230,7 @@ async def test_create_group_lost_response_is_read_back_and_not_resent(settings, 
                     "result": {
                         "group_id": 77,
                         "type": "network",
-                        "member_attributes": {"ip_prefix": ["10.0.0.0/24"]},
+                        "member_attributes": attrs("network", ["10.0.0.0/24"]),
                     }
                 },
             )
@@ -264,12 +283,14 @@ async def test_update_group_adds_members_and_sends_only_the_member_list(settings
         elicitation=ask,
     )
     out = result.structured_content
-    assert sent(write) == {"member_attributes": {"ip_prefix": ["10.0.0.0/24", "10.0.1.5/32", "10.0.2.0/24"]}}
+    assert sent(write) == {
+        "member_attributes": attrs("network", ["10.0.0.0/24", "10.0.1.5/32", "10.0.2.0/24"])
+    }
     assert write.call_count == 1 and not others.called
     assert {"field": "member_attributes.ip_prefix (added)", "before": None, "after": ["10.0.2.0/24"]} in out[
         "diff"
     ]
-    assert any("ip_prefix_local" in w for w in out["warnings"])  # not sent: named
+    assert not any("ip_prefix_local" in w for w in out["warnings"])  # sent, equal to ip_prefix
     assert out["dependencies"] == [{"policy_type": "group", "policy_id": 7, "name": "allow-web"}]
     assert "allow-web" in ask.messages[0]
     assert "s3cr3t" not in text(result) and "s3cr3t" not in ask.messages[0]
@@ -278,18 +299,18 @@ async def test_update_group_adds_members_and_sends_only_the_member_list(settings
     assert out["phase"] == "accepted"
 
 
-async def test_update_group_remove_and_rename(settings, api, transport):
+async def test_update_group_remove(settings, api, transport):
     group_routes(api)
-    api.get("/api/v2/groups/name/frontends").respond(404, json={})
     write = api.patch(f"/api/v2/groups/{GROUP_ID}").respond(json={})
     await run(
         settings,
         transport,
         "ztb_update_group",
-        {"group_id": GROUP_ID, "remove": ["10.0.1.5"], "name": "frontends"},
+        {"group_id": GROUP_ID, "remove": ["10.0.1.5"]},
         elicitation=prompt(),
     )
-    assert sent(write) == {"member_attributes": {"ip_prefix": ["10.0.0.0/24"]}, "name": "frontends"}
+    # Both keys: a PATCH with ip_prefix alone empties the group (lab-verified).
+    assert sent(write) == {"member_attributes": attrs("network", ["10.0.0.0/24"])}
 
 
 async def test_update_group_replace(settings, api, transport):
@@ -302,7 +323,7 @@ async def test_update_group_replace(settings, api, transport):
         {"group_id": GROUP_ID, "replace": ["10.9.0.0/16"]},
         elicitation=prompt(),
     )
-    assert sent(write) == {"member_attributes": {"ip_prefix": ["10.9.0.0/16"]}}
+    assert sent(write) == {"member_attributes": attrs("network", ["10.9.0.0/16"])}
 
 
 async def test_update_group_already_satisfied_is_no_change(settings, api, transport):
@@ -364,12 +385,10 @@ async def test_update_group_406_system_group_is_blocked(settings, api, transport
     [
         ({"remove": ["10.7.7.0/24"]}, "is not a member"),
         ({"remove": ["10.0.0.0/24", "10.0.1.5"]}, "no members left"),
-        ({"name": "taken"}, "already exists"),
     ],
 )
 async def test_update_group_blockers(settings, api, transport, args, blocker):
     group_routes(api)
-    api.get("/api/v2/groups/name/taken").respond(json={"result": {"group_id": 99}})
     others = other_writes(api)
     out = (
         await run(settings, transport, "ztb_update_group", {"group_id": GROUP_ID, **args})
@@ -385,6 +404,7 @@ async def test_update_group_blockers(settings, api, transport, args, blocker):
         {"replace": ["10.0.0.0/24"], "add": ["10.0.1.0/24"]},
         {"add": ["bad"]},
         {"add": ["10.0.0.0/24"], "members": ["x"]},
+        {"add": ["10.0.9.0/24"], "name": "frontends"},  # ZTB refuses renames: not a parameter
     ],
 )
 async def test_update_group_rejects_bad_input(settings, api, transport, args):
@@ -407,7 +427,7 @@ async def test_update_group_unreadable_references_block(settings, api, transport
 
 @pytest.mark.parametrize("mode", ["auto", "legacy"])
 async def test_update_group_lost_response_reads_back_without_resending(settings, api, transport, mode):
-    updated = {**GROUP, "member_attributes": {"ip_prefix": ["10.0.0.0/24", "10.0.1.5/32", "10.0.2.0/24"]}}
+    updated = {**GROUP, "member_attributes": attrs("network", ["10.0.0.0/24", "10.0.1.5/32", "10.0.2.0/24"])}
     api.get(f"/api/v2/groups/{GROUP_ID}").mock(
         side_effect=lambda r: httpx.Response(200, json={"result": updated if write.called else GROUP})
     )
@@ -605,3 +625,66 @@ async def test_delete_group_blocks_a_group_nested_in_another_group(settings, api
     out = result.structured_content
     assert any("member of group" in b for b in out.get("blockers") or []), out
     assert not delete.called and not others.called
+
+
+# ---- twin member keys (lab-verified: the base key alone stores no members) -----------------------
+
+
+@pytest.mark.parametrize("stored", [{"ip_prefix": ["10.0.0.0/24"]}, {}])
+async def test_create_group_without_the_stored_twin_key_is_not_verified(settings, api, transport, stored):
+    api.get("/api/v2/groups/name/web-servers").mock(
+        side_effect=lambda r: (
+            httpx.Response(
+                200, json={"result": {"group_id": 77, "type": "network", "member_attributes": stored}}
+            )
+            if create.called
+            else httpx.Response(404, json={})
+        )
+    )
+    create = api.post("/api/v2/groups").respond(201, json={"result": {"group_id": 77}})
+    out = (
+        await run(
+            settings,
+            transport,
+            "ztb_create_group",
+            {"name": "web-servers", "group_type": "network", "members": ["10.0.0.0/24"]},
+            elicitation=prompt(),
+        )
+    ).structured_content
+    assert out["phase"] == "accepted" and out["evidence"]["members_match"] is False
+
+
+async def test_update_group_with_a_differing_twin_key_warns_and_sets_both(settings, api, transport):
+    group = {**GROUP, "type": "mac", "member_attributes": {"macs": ["aa:bb:cc:dd:ee:01"], "macs_local": []}}
+    group_routes(api, group=group)
+    write = api.patch(f"/api/v2/groups/{GROUP_ID}").respond(json={})
+    out = (
+        await run(
+            settings,
+            transport,
+            "ztb_update_group",
+            {"group_id": GROUP_ID, "add": ["AA-BB-CC-DD-EE-02"]},
+            elicitation=prompt(),
+        )
+    ).structured_content
+    assert sent(write) == {"member_attributes": attrs("mac", ["aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02"])}
+    assert any("macs_local differs" in w for w in out["warnings"])
+
+
+async def test_update_group_verify_needs_the_twin_key_too(settings, api, transport):
+    half = {**GROUP, "member_attributes": {"ip_prefix": ["10.0.0.0/24"], "ip_prefix_local": []}}
+    api.get(f"/api/v2/groups/{GROUP_ID}").mock(
+        side_effect=lambda r: httpx.Response(200, json={"result": half if write.called else GROUP})
+    )
+    api.get(f"/api/v2/groups/{GROUP_ID}/policies").respond(json=NO_REFS)
+    write = api.patch(f"/api/v2/groups/{GROUP_ID}").respond(json={})
+    out = (
+        await run(
+            settings,
+            transport,
+            "ztb_update_group",
+            {"group_id": GROUP_ID, "remove": ["10.0.1.5"]},
+            elicitation=prompt(),
+        )
+    ).structured_content
+    assert out["phase"] == "accepted"

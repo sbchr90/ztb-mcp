@@ -1,5 +1,5 @@
-"""Configuration write tools: cluster NTP, site settings and DNS, network DHCP and DNS, DHCP
-reservations, and per-interface WAN monitoring.
+"""Configuration write tools: cluster NTP, site settings and DNS, network DHCP and DNS, and
+per-interface WAN monitoring.
 
 Every update is read-modify-write: the plan GETs the stored object, changes only what the caller
 set, and sends the rest back as it was (`_merge.merge_update`). Live-verified shapes:
@@ -10,7 +10,12 @@ set, and sends the rest back as it was (`_merge.merge_update`). Live-verified sh
   (`clusterByName`), so the PUT gets the value all the site's clusters share, and the call is
   blocked if they disagree. `secret_key` is never sent.
 - Network: the GET by ID lacks `gateway_id`, which the PUT needs as `gateways`; it comes from
-  the network's row in the cluster's network list. `dhcp_range` is not part of the PUT.
+  the network's row in its site's network list (`/api/v2/Network/?siteId=`; listed by
+  `cluster_id`, the rows have no gateway_id). `dhcp_range` is not part of the PUT.
+- DHCP reservations are not offered (lab-verified 2026-12-26): `reserveIPByNetwork` only adds, no
+  endpoint removes one, `ip-reservations` reads back null, and the entry shows up only in
+  `/Network/assignments` with an empty `assignment_type`, so neither the result nor the `type`
+  ZTB expects can be checked.
 - Interface monitoring has no envelope: `{gateway_id, interfaces: [...] | null}`; each interface's
   `status` is live telemetry and is neither compared nor shown.
 Cluster-scope DNS is not offered: its only write path is the full cluster PUT, which also carries
@@ -18,7 +23,6 @@ HA switchover and upgrade fields.
 No `from __future__ import annotations` (see _guard.py).
 """
 
-import ipaddress
 import re
 from typing import Annotated, Any, Literal
 
@@ -27,7 +31,6 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.mcpserver.resolve import Resolve
 from pydantic import Field
 
-from ...shaping import extract_rows
 from .._common import (
     UUID_PATTERN,
     ClusterId,
@@ -35,11 +38,11 @@ from .._common import (
     SiteId,
     api_get,
     api_get_section,
+    cluster_index,
     fetch_all,
     seg,
 )
 from ._guard import (
-    MAX_IDS,
     Check,
     DryRun,
     ExpectedPlanId,
@@ -53,10 +56,7 @@ from ._guard import (
 from ._merge import Patch, UpdateContract, merge_update
 from ._support import (
     NAME_PATTERN,
-    TEXT_PATTERN,
     constructed,
-    ip_address,
-    mac_address,
     readback,
     result_of,
     server_address,
@@ -70,7 +70,6 @@ TOOLS = (
     "ztb_update_site_settings",
     "ztb_update_dns_settings",
     "ztb_update_network_dhcp",
-    "ztb_add_dhcp_reservations",
     "ztb_update_interface_monitoring",
 )
 
@@ -250,9 +249,10 @@ async def _plan_site(ctx: Context, tool: str, site_id: str, values: dict[str, An
     site, clusters, blockers = await _site_state(ctx, site_id)
     update = merge_update(_site_raw(site, clusters), constructed(_SitePut, values), SITE_CONTRACT)
     blockers += list(update.blockers)
-    warnings = ["secret_key is never sent by this tool; whether ZTB keeps it when omitted is unverified"]
-    if "dns" in values:
-        warnings.append("the site DNS list is sent comma-separated (the separator is unverified)")
+    warnings = [
+        "secret_key is never sent by this tool; the site GET returns it empty, so whether ZTB keeps "
+        "it can't be checked"
+    ]
     if site.get("template_id"):
         warnings.append("the site uses a template, whose settings may override this change")
     warnings.append(
@@ -439,8 +439,16 @@ async def _network(ctx: Context, network_id: str) -> dict[str, Any]:
 
 
 async def _network_row(ctx: Context, network: dict[str, Any]) -> tuple[dict[str, Any] | None, Check]:
-    """The network's row in its cluster's network list (only the list has gateway_id)."""
+    """The network's row in its site's network list (only the list has gateway_id). The list must be
+    read by `siteId`: by `cluster_id` its rows carry no gateway_id (lab-verified 2026-12-26)."""
     wanted = str(network.get("id"))
+    index = await cluster_index(ctx)
+    site = index.sites.get(_cluster_int(network)) if _cluster_int(network) is not None else None
+    if site is None:
+        detail = f"the site of cluster {network.get('cluster_id')} could not be determined"
+        if not index.complete:
+            detail += f" (site index incomplete: {index.reason})"
+        return None, Check("network listed in its site", False, True, detail)
 
     def found(rows: list[Any]) -> bool:
         return any(isinstance(r, dict) and str(r.get("id")) == wanted for r in rows)
@@ -448,7 +456,7 @@ async def _network_row(ctx: Context, network: dict[str, Any]) -> tuple[dict[str,
     fetched = await fetch_all(
         ctx,
         "/api/v2/Network/",
-        {"cluster_id": network.get("cluster_id")},
+        {"siteId": site["site_id"]},
         key="id",
         size=NETWORK_PAGE_SIZE,
         max_pages=MAX_NETWORK_PAGES,
@@ -456,9 +464,9 @@ async def _network_row(ctx: Context, network: dict[str, Any]) -> tuple[dict[str,
     )
     row = next((r for r in fetched.rows if isinstance(r, dict) and str(r.get("id")) == wanted), None)
     if row is not None:
-        return row, Check("network listed in its cluster", True)
-    detail = "not in the cluster's network list" + ("" if fetched.complete else f" ({fetched.reason})")
-    return None, Check("network listed in its cluster", False, True, detail)
+        return row, Check("network listed in its site", True)
+    detail = "not in the site's network list" + ("" if fetched.complete else f" ({fetched.reason})")
+    return None, Check("network listed in its site", False, True, detail)
 
 
 def _cluster_int(network: dict[str, Any]) -> int | None:
@@ -583,7 +591,6 @@ async def _plan_dns(ctx: Context, scope: str, target_id: str, servers: list[str]
         target_id,
         {"per_network_dns": wanted},
         f"set the DNS servers of network {target_id}",
-        warnings=("the network DNS list is sent comma-separated (the separator is unverified)",),
     )
 
 
@@ -609,155 +616,6 @@ async def _plan_dhcp(
         f"change DHCP of network {network_id}",
         warnings=("a wrong DHCP setting stops address assignment for every device on this network",),
         dhcp_profile_id=dhcp_profile_id,
-    )
-
-
-# ---- DHCP reservations --------------------------------------------------------------------------------
-
-
-class Reservation(Patch):
-    """One fixed address for one device."""
-
-    ip_address: Annotated[str, Field(max_length=45, description="IP address inside the network")]
-    mac_address: Annotated[str, Field(max_length=17, description="Device MAC, aa:bb:cc:dd:ee:ff")]
-    hostname: Annotated[
-        str | None, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9.-]{0,62}$", description="Host name")
-    ] = None
-    description: Annotated[str | None, Field(max_length=128, pattern=TEXT_PATTERN)] = None
-
-
-def _reservation_rows(body: Any) -> list[dict[str, Any]] | None:
-    """Existing reservations (shape unverified: every network in the tenant had none). None if
-    the response has no recognizable list."""
-    result = result_of(body)
-    if result in (None, "", {}, []):
-        return []
-    if isinstance(result, list):
-        return [r for r in result if isinstance(r, dict)]
-    if isinstance(result, dict):
-        for key in ("ip_reservations", "reservations", "rows", "data", "items"):
-            if isinstance(result.get(key), list):
-                return [r for r in result[key] if isinstance(r, dict)]
-        rows, _ = extract_rows(result)
-        if rows:
-            return [r for r in rows if isinstance(r, dict)]
-    return None
-
-
-def _reserved(row: dict[str, Any]) -> tuple[str | None, str | None]:
-    ip = row.get("static_ip") or row.get("ip_address") or row.get("ip")
-    mac = row.get("mac_address") or row.get("mac")
-    try:
-        ip = str(ipaddress.ip_address(str(ip).strip())) if ip else None
-    except ValueError:
-        ip = str(ip)
-    return ip, (str(mac).lower().replace("-", ":") if mac else None)
-
-
-def _network_range(network: dict[str, Any]) -> ipaddress.IPv4Network | ipaddress.IPv6Network | None:
-    ip_range, subnet = str(network.get("ip_range") or "").strip(), str(network.get("subnet") or "").strip()
-    try:
-        if "/" in ip_range:
-            return ipaddress.ip_network(ip_range, strict=False)
-        if ip_range and subnet:
-            return ipaddress.ip_network(f"{ip_range}/{subnet.lstrip('/')}", strict=False)
-    except ValueError:
-        return None
-    return None
-
-
-async def _reservations(ctx: Context, network_id: str) -> tuple[list[dict[str, Any]], Check]:
-    section = await api_get_section(ctx, f"/api/v2/Network/ip-reservations/{seg(network_id)}")
-    if section.availability == "not_configured":
-        return [], Check("existing reservations read", True)
-    if section.availability != "ok":
-        return [], Check("existing reservations read", False, True, section.error or section.availability)
-    rows = _reservation_rows(section.body)
-    if rows is None:
-        return [], Check("existing reservations read", False, True, "unrecognized response shape")
-    return rows, Check("existing reservations read", True)
-
-
-async def _plan_reservations(ctx: Context, network_id: str, reservations: list[Reservation]) -> Plan:
-    wanted = []
-    for item in reservations:
-        entry: dict[str, Any] = {
-            "ip_address": ip_address(item.ip_address),
-            "mac_address": mac_address(item.mac_address),
-        }
-        if item.hostname:
-            entry["hostname"] = item.hostname
-        if item.description:
-            entry["description"] = item.description
-        wanted.append(entry)
-    ips, macs = [w["ip_address"] for w in wanted], [w["mac_address"] for w in wanted]
-    if len(set(ips)) != len(ips) or len(set(macs)) != len(macs):
-        raise ToolError("Each IP address and each MAC address may appear only once")
-    network = await _network(ctx, network_id)
-    cluster_id = _cluster_int(network)
-    checks = list(await scope_checks(ctx, cluster_id=cluster_id)) if cluster_id is not None else []
-    existing, existing_check = await _reservations(ctx, network_id)
-    checks.append(existing_check)
-    blockers = []
-    subnet = _network_range(network)
-    if subnet is None:
-        blockers.append("the network's address range (ip_range/subnet) could not be read")
-    gateway = str(network.get("default_gateway") or "").strip()
-    taken = {_reserved(r)[0]: r for r in existing}
-    taken_macs = {_reserved(r)[1] for r in existing}
-    for entry in wanted:
-        ip = ipaddress.ip_address(entry["ip_address"])
-        if subnet is not None:
-            if ip not in subnet:
-                blockers.append(f"{ip} is outside the network {subnet}")
-            elif (
-                subnet.version == 4
-                and subnet.prefixlen <= 30
-                and ip in (subnet.network_address, subnet.broadcast_address)
-            ):
-                blockers.append(f"{ip} is the network or broadcast address of {subnet}")
-        if gateway and entry["ip_address"] == gateway:
-            blockers.append(f"{ip} is the network's default gateway")
-        if entry["ip_address"] in taken:
-            blockers.append(f"{ip} is already reserved")
-        if entry["mac_address"] in taken_macs:
-            blockers.append(f"{entry['mac_address']} already has a reservation")
-
-    async def verify(ctx: Context, plan: Plan) -> Any:
-        fresh, fresh_check = await _reservations(ctx, network_id)
-        if not fresh_check.passed:
-            return readback("unknown", detail=fresh_check.detail)
-        now = {_reserved(r)[0]: _reserved(r)[1] for r in fresh}
-        results = [
-            {
-                "id": w["ip_address"],
-                "phase": "verified" if now.get(w["ip_address"]) == w["mac_address"] else "failed",
-            }
-            for w in wanted
-        ]
-        phases = {r["phase"] for r in results}
-        overall = "verified" if phases == {"verified"} else "failed" if phases == {"failed"} else "partial"
-        return readback(overall, results=results)
-
-    current = {k: network.get(k) for k in NETWORK_PREVIEW if k in network}
-    current["existing_reservations"] = len(existing)
-    return Plan(
-        tool="ztb_add_dhcp_reservations",
-        action=f"add {len(wanted)} DHCP reservation(s) to network {network_id}",
-        method="POST",
-        path=f"/api/v2/Network/reserveIPByNetwork/{seg(network_id)}",
-        body={"ip_reservations": wanted},
-        current=current,
-        identity={
-            "network": {k: network.get(k) for k in NETWORK_PREVIEW},
-            "existing": sorted([list(_reserved(r)) for r in existing], key=str),
-        },
-        targets=ips,
-        tenant_ref=await tenant_of(ctx),
-        blockers=tuple(blockers),
-        checks=tuple(checks),
-        verify=verify,
-        recovery=("Reservations can't be removed through the API: remove them in the ZTB admin UI.",),
     )
 
 
@@ -937,21 +795,6 @@ def register(mcp: MCPServer, options: WriteOptions) -> None:
         """Change a network's (VLAN's) DHCP service or DHCP profile. Every other network setting is
         sent back unchanged. A wrong value stops address assignment on the network. Asks the user
         to confirm."""
-        return await execute(ctx, options, plan, answer, dry_run, expected_plan_id)
-
-    @tool(mcp, TOOLS, destructive=False, idempotent=False)
-    async def ztb_add_dhcp_reservations(
-        ctx: Context,
-        network_id: NetworkId,
-        reservations: Annotated[list[Reservation], Field(min_length=1, max_length=MAX_IDS)],
-        plan: Annotated[Plan, Resolve(_plan_reservations)],
-        answer: confirmation(_plan_reservations),
-        dry_run: DryRun = False,
-        expected_plan_id: ExpectedPlanId = None,
-    ) -> WriteResult:
-        """Add fixed DHCP addresses (IP + MAC) to a network. Each IP must be inside the network,
-        not its gateway, and not reserved yet; each MAC only once. The API can't remove
-        reservations again (use the admin UI). Asks the user to confirm."""
         return await execute(ctx, options, plan, answer, dry_run, expected_plan_id)
 
     @tool(mcp, TOOLS, destructive=True, idempotent=True)

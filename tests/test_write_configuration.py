@@ -66,8 +66,13 @@ async def run(settings, transport, name, args, **kw):
 
 async def test_configuration_tools_are_registered(settings, transport):
     tools = await tool_schemas(settings, transport, "configuration")
-    assert len(tools) == 6
-    assert tools["ztb_add_dhcp_reservations"].annotations.destructive_hint is False
+    assert set(tools) == {
+        "ztb_set_cluster_ntp_servers",
+        "ztb_update_site_settings",
+        "ztb_update_dns_settings",
+        "ztb_update_network_dhcp",
+        "ztb_update_interface_monitoring",
+    }  # no DHCP reservations: add-only, no removal, no read-back (lab-verified)
     dns = tools["ztb_update_dns_settings"].input_schema["properties"]["scope"]
     assert "cluster" not in json.dumps(dns)
     for tool in tools.values():
@@ -465,7 +470,7 @@ async def test_network_dhcp_sends_the_full_network_with_gateways_from_the_list(s
     body = sent(write)
     assert body == NETWORK_BODY | {"dhcp_service": "no_dhcp", "dhcp_profile_id": 3}
     assert "dhcp_range" not in body and "current_state" not in body
-    assert dict(routes["list"].calls[0].request.url.params)["cluster_id"] == "7"
+    assert dict(routes["list"].calls[0].request.url.params)["siteId"] == SITE_ID
     assert write.call_count == 1 and not others.called
     assert {d["field"] for d in out["diff"]} == {"dhcp_service", "dhcp_profile_id"}
 
@@ -585,139 +590,6 @@ async def test_dns_input_is_validated(settings, api, transport, args):
     others = other_writes(api)
     result = await run(settings, transport, "ztb_update_dns_settings", args)
     assert result.is_error and not others.called
-
-
-# ---- DHCP reservations ---------------------------------------------------------------------------------
-
-RESERVATION = {"ip_address": "10.1.0.50", "mac_address": "AA:BB:CC:DD:EE:01", "hostname": "printer-1"}
-
-
-def reservation_routes(api, existing=None):
-    network_routes(api)
-    return api.get("/api/v2/Network/ip-reservations/net-1").respond(json={"result": existing or []})
-
-
-async def test_reservations_post_validated_entries_and_read_back(settings, api, transport):
-    route = reservation_routes(api)
-    route.mock(
-        side_effect=lambda r: httpx.Response(
-            200,
-            json={
-                "result": [{"id": 1, "static_ip": "10.1.0.50", "mac_address": "aa:bb:cc:dd:ee:01"}]
-                if write.called
-                else []
-            },
-        )
-    )
-    write = api.post("/api/v2/Network/reserveIPByNetwork/net-1").respond(json={"token": "tok-secret"})
-    others = other_writes(api)
-    result = await run(
-        settings,
-        transport,
-        "ztb_add_dhcp_reservations",
-        {"network_id": "net-1", "reservations": [RESERVATION]},
-        elicitation=prompt(),
-    )
-    out = result.structured_content
-    assert sent(write) == {
-        "ip_reservations": [
-            {"ip_address": "10.1.0.50", "mac_address": "aa:bb:cc:dd:ee:01", "hostname": "printer-1"}
-        ]
-    }
-    assert write.call_count == 1 and not others.called
-    assert out["phase"] == "verified" and out["results"] == [{"id": "10.1.0.50", "phase": "verified"}]
-    assert "tok-secret" not in text(result)
-
-
-@pytest.mark.parametrize(
-    ("entry", "existing", "blocker"),
-    [
-        ({"ip_address": "10.2.0.5"}, [], "outside the network"),
-        ({"ip_address": "10.1.0.1"}, [], "default gateway"),
-        ({"ip_address": "10.1.0.255"}, [], "broadcast"),
-        ({}, [{"static_ip": "10.1.0.50", "mac_address": "aa:bb:cc:dd:ee:99"}], "already reserved"),
-        ({}, [{"static_ip": "10.1.0.60", "mac_address": "aa:bb:cc:dd:ee:01"}], "already has a reservation"),
-    ],
-)
-async def test_reservation_blockers(settings, api, transport, entry, existing, blocker):
-    reservation_routes(api, existing)
-    others = other_writes(api)
-    out = (
-        await run(
-            settings,
-            transport,
-            "ztb_add_dhcp_reservations",
-            {"network_id": "net-1", "reservations": [RESERVATION | entry]},
-        )
-    ).structured_content
-    assert out["phase"] == "blocked" and any(blocker in b for b in out["blockers"]), out["blockers"]
-    assert not others.called
-
-
-async def test_reservations_unreadable_existing_list_blocks(settings, api, transport):
-    network_routes(api)
-    api.get("/api/v2/Network/ip-reservations/net-1").respond(json={"result": "unexpected"})
-    others = other_writes(api)
-    out = (
-        await run(
-            settings,
-            transport,
-            "ztb_add_dhcp_reservations",
-            {"network_id": "net-1", "reservations": [RESERVATION]},
-        )
-    ).structured_content
-    assert out["phase"] == "blocked" and any("existing reservations" in b for b in out["blockers"])
-    assert not others.called
-
-
-@pytest.mark.parametrize(
-    "reservations",
-    [
-        [RESERVATION, RESERVATION | {"mac_address": "aa:bb:cc:dd:ee:02"}],  # same IP twice
-        [RESERVATION, RESERVATION | {"ip_address": "10.1.0.51"}],  # same MAC twice
-        [RESERVATION | {"mac_address": "nope"}],
-        [RESERVATION | {"ip_address": "printer"}],
-        [RESERVATION | {"tags": "x"}],
-        [],
-    ],
-)
-async def test_reservation_input_is_validated(settings, api, transport, reservations):
-    reservation_routes(api)
-    others = other_writes(api)
-    result = await run(
-        settings,
-        transport,
-        "ztb_add_dhcp_reservations",
-        {"network_id": "net-1", "reservations": reservations},
-    )
-    assert result.is_error and not others.called
-
-
-async def test_reservations_lost_response_reads_back_partial_without_resending(settings, api, transport):
-    route = reservation_routes(api)
-    route.mock(
-        side_effect=lambda r: httpx.Response(
-            200,
-            json={
-                "result": [{"static_ip": "10.1.0.50", "mac_address": "aa:bb:cc:dd:ee:01"}]
-                if write.called
-                else []
-            },
-        )
-    )
-    write = api.post("/api/v2/Network/reserveIPByNetwork/net-1").mock(side_effect=httpx.ReadTimeout("lost"))
-    two = [RESERVATION, {"ip_address": "10.1.0.51", "mac_address": "aa:bb:cc:dd:ee:02"}]
-    out = (
-        await run(
-            settings,
-            transport,
-            "ztb_add_dhcp_reservations",
-            {"network_id": "net-1", "reservations": two},
-            elicitation=prompt(),
-        )
-    ).structured_content
-    assert write.call_count == 1  # a POST is never resent
-    assert out["phase"] == "partial" and [r["phase"] for r in out["results"]] == ["verified", "failed"]
 
 
 # ---- interface monitoring -------------------------------------------------------------------------------
@@ -907,3 +779,30 @@ async def test_site_verify_is_not_verified_when_cluster_values_cannot_be_reread(
     )
     if not result.is_error:
         assert out["evidence"].get("cluster_values_unchanged") is None
+
+
+# ---- network row lookup (lab-verified: listed by cluster_id, rows carry no gateway_id) -----------
+
+
+async def test_network_row_is_read_from_the_sites_network_list(settings, api, transport):
+    routes = network_routes(api)
+    api.put("/api/v2/Network/update/net-1").respond(json={})
+    await run(
+        settings,
+        transport,
+        "ztb_update_network_dhcp",
+        {"network_id": "net-1", "dhcp_service": "no_dhcp", "dry_run": True},
+    )
+    params = dict(routes["list"].calls[0].request.url.params)
+    assert params.get("siteId") == SITE_ID and "cluster_id" not in params
+
+
+async def test_network_of_a_cluster_without_a_site_is_blocked(settings, api, transport):
+    network_routes(api, network={**NETWORK, "cluster_id": "99"})
+    others = other_writes(api)
+    out = (
+        await run(
+            settings, transport, "ztb_update_network_dhcp", {"network_id": "net-1", "dhcp_service": "no_dhcp"}
+        )
+    ).structured_content
+    assert out["phase"] == "blocked" and not others.called

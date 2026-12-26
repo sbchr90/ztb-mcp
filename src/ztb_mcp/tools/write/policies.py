@@ -5,14 +5,28 @@ Only `type: user` policies that are not module members, recommender-created, sha
 policies are handled; anything else is a blocker. Live-verified facts this relies on:
 - every policy in the tenant has exactly one rule; a policy's PUT is set-based (src/dst ID sets),
   so a metadata update rebuilds the body from the policy and its single rule;
+- a rule's `sequence_number` is its slot in the whole site's evaluation order, not within its
+  policy: a new policy pushes every later policy down by one. A second rule in a policy gets a slot
+  of its own (lab-verified 2026-12-26: a rule added "at the top" was evaluated before three other
+  policies, and the policy was then listed once per slot). So there is no tool that adds rules to
+  a policy (create another policy instead), and reorder blocks a policy listed in more than one slot;
 - rules have their own GET/POST/PUT; the rule GET says `src_zone_negate`/`dst_zone_negate` where the
   PUT says `*_zone_group_negate`, and has no `type` (taken from the parent policy);
 - `GET /api/v2/group-policies?site_id=&format=nested` gives each policy or module slot a
   `sequence_number` (user 1..k, then global, then system); the flat list has the same order.
 
-Wildcards are explicit: a group slot takes a group ID or "any" (ID 0); source and destination
-have no default. Previews add a local duplicate/shadowing analysis, labelled "prediction (local)",
-and ZTB's own policychecker output for the site, labelled "server validation".
+Wildcards are explicit: a group slot takes a group ID or "any"; source and destination have no
+default. For port and zone slots "any" is group ID 0. For source and destination it is ZTB's
+built-in `System-Allow-All-Group` (0.0.0.0/0), which ZTB's own policies use: a policy POST with
+source or destination ID 0 answers HTTP 500 (lab-verified 2026-12-26), so the tool looks the group
+up by name, checks it, and blocks if it isn't there as expected. Previews add a local
+duplicate/shadowing analysis, labelled "prediction (local)", and ZTB's own policychecker output
+for the site, labelled "server validation".
+
+Every policy carries `rks`: the Ransomware Kill Switch levels (green, yellow, orange, red) it is
+active at. A policy POST without at least one level is HTTP 400 ("Atleast one RKS state is
+required"); new policies default to green only, like most existing user policies, and updates send
+the stored levels back unchanged.
 No `from __future__ import annotations` (see _guard.py).
 """
 
@@ -23,7 +37,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.mcpserver.resolve import Resolve
 from pydantic import Field
 
-from .._common import SiteId, api_get, api_get_section, cluster_index, fetch_all, seg
+from .._common import SiteId, api_get, api_get_section, cluster_index, fetch_all, memoized, seg
 from ..policies import POLICY_HINT, RULE_HINT, group_id
 from ._guard import (
     MAX_IDS,
@@ -44,7 +58,6 @@ GROUP = "policies"
 TOOLS = (
     "ztb_create_group_policy",
     "ztb_update_group_policy",
-    "ztb_create_group_policy_rule",
     "ztb_update_group_policy_rule",
     "ztb_reorder_group_policies",
     "ztb_delete_group_policy",
@@ -70,6 +83,11 @@ SLOTS: dict[str, tuple[str, str, str, str]] = {
 # What a rule matches (GET names). Two rules with equal values match the same traffic.
 MATCH_IDS = ("src_group_id", "dst_group_id", "dst_port_group_id", "src_zone_group_id", "dst_zone_group_id")
 MATCH_FIXED_IDS = ("src_port_group_id", "ts_group_id")  # not settable here: always 0 (any)
+ENDPOINT_IDS = ("src_group_id", "dst_group_id")
+ANY_ENDPOINT_GROUP = "System-Allow-All-Group"
+ANY_ENDPOINT_PREFIXES = ["0.0.0.0/0"]
+RKS_LEVELS = ("green", "yellow", "orange", "red")
+RksLevel = Literal["green", "yellow", "orange", "red"]
 MATCH_FLAGS = (
     "src_group_negate",
     "dst_group_negate",
@@ -190,11 +208,26 @@ Description = Annotated[
 SlotGroup = Annotated[int, Field(ge=1)] | Literal["any"]
 SrcGroup = Annotated[
     SlotGroup,
-    Field(description='Source group ID (not a port, zone or time-schedule group), or "any"'),
+    Field(
+        description='Source group ID (not a port, zone or time-schedule group), or "any" '
+        "(ZTB's built-in System-Allow-All-Group, 0.0.0.0/0)"
+    ),
 ]
 DstGroup = Annotated[
     SlotGroup,
-    Field(description='Destination group ID (not a port, zone or time-schedule group), or "any"'),
+    Field(
+        description='Destination group ID (not a port, zone or time-schedule group), or "any" '
+        "(ZTB's built-in System-Allow-All-Group, 0.0.0.0/0)"
+    ),
+]
+RksStates = Annotated[
+    list[RksLevel],
+    Field(
+        min_length=1,
+        max_length=4,
+        description="Ransomware Kill Switch levels the policy is active at (green, yellow, orange, red). "
+        "Default: green only",
+    ),
 ]
 PortGroup = Annotated[SlotGroup, Field(description='Destination port group ID (an l4port group), or "any"')]
 ZoneGroup = Annotated[
@@ -275,8 +308,8 @@ class _PolicyPut(Patch):
 # ---- small helpers ------------------------------------------------------------------------------
 
 
-def _slot_id(value: Any) -> int:
-    return 0 if value == "any" else int(value)
+def _slot_id(value: Any, any_id: int = 0) -> int:
+    return any_id if value == "any" else int(value)
 
 
 def _int(value: Any) -> Any:
@@ -303,10 +336,13 @@ def requested_match(
     dst_port_group_negate: bool,
     src_zone_negate: bool,
     dst_zone_negate: bool,
+    *,
+    any_endpoint: int = 0,
 ) -> dict[str, Any]:
+    """The requested match; "any" in source/destination becomes `any_endpoint` (see the docstring)."""
     return {
-        "src_group_id": _slot_id(src_group),
-        "dst_group_id": _slot_id(dst_group),
+        "src_group_id": _slot_id(src_group, any_endpoint),
+        "dst_group_id": _slot_id(dst_group, any_endpoint),
         "dst_port_group_id": _slot_id(dst_port_group),
         "src_zone_group_id": _slot_id(src_zone_group),
         "dst_zone_group_id": _slot_id(dst_zone_group),
@@ -320,13 +356,15 @@ def requested_match(
     }
 
 
-def covers(wide: dict[str, Any], narrow: dict[str, Any]) -> bool:
+def covers(wide: dict[str, Any], narrow: dict[str, Any], any_ids: frozenset[int] = frozenset()) -> bool:
     """Whether every packet `narrow` matches is also matched by `wide` (approximate: groups are
-    compared by ID, not by their members). A non-negated wildcard covers anything."""
+    compared by ID, not by their members). A non-negated wildcard covers anything; `any_ids` are
+    source/destination groups that mean "any" (the built-in allow-all group)."""
     for id_field in MATCH_IDS + MATCH_FIXED_IDS:
         negate = NEGATE_OF.get(id_field)
         wide_neg = bool(wide.get(negate)) if negate else False
-        if wide[id_field] == 0 and not wide_neg:
+        wild = wide[id_field] == 0 or (id_field in ENDPOINT_IDS and wide[id_field] in any_ids)
+        if wild and not wide_neg:
             continue
         if wide[id_field] != narrow[id_field] or wide_neg != (bool(narrow.get(negate)) if negate else False):
             return False
@@ -443,6 +481,55 @@ async def _groups_by_id(ctx: Context, ids: set[int]) -> tuple[dict[int, dict[str
     return rows, Check("group list complete", complete, True, detail)
 
 
+async def any_endpoint_group(ctx: Context) -> tuple[int, list[str]]:
+    """(group ID, blockers) of the built-in group that "any" means in source/destination slots.
+    It must be a system network group named ANY_ENDPOINT_GROUP holding exactly 0.0.0.0/0."""
+
+    async def load() -> tuple[int, list[str]]:
+        def found(rows: list[Any]) -> bool:
+            return any(isinstance(r, dict) and r.get("name") == ANY_ENDPOINT_GROUP for r in rows)
+
+        fetched = await fetch_all(
+            ctx,
+            "/api/v2/groups",
+            {"search": ANY_ENDPOINT_GROUP},
+            key="group_id",
+            size_key="size",
+            size=GROUP_PAGE_SIZE,
+            max_pages=MAX_GROUP_PAGES,
+            until=found,
+        )
+        rows = [r for r in fetched.rows if isinstance(r, dict) and r.get("name") == ANY_ENDPOINT_GROUP]
+        problem = None
+        if len(rows) != 1:
+            problem = f"{len(rows)} groups named {ANY_ENDPOINT_GROUP} were found"
+        else:
+            row = rows[0]
+            attributes = row.get("member_attributes")
+            prefixes = attributes.get("ip_prefix") if isinstance(attributes, dict) else None
+            if row.get("owner") != "system" or row.get("type") != "network":
+                problem = f"{ANY_ENDPOINT_GROUP} is not a system network group"
+            elif prefixes != ANY_ENDPOINT_PREFIXES:
+                problem = f"{ANY_ENDPOINT_GROUP} does not hold exactly 0.0.0.0/0"
+            elif isinstance(row.get("group_id"), int) and row["group_id"] > 0:
+                return row["group_id"], []
+            else:
+                problem = f"{ANY_ENDPOINT_GROUP} has no valid group_id"
+        return 0, [
+            f'"any" as source or destination means ZTB\'s built-in {ANY_ENDPOINT_GROUP}, but {problem}: '
+            "give a group ID from ztb_list_groups instead"
+        ]
+
+    return await memoized(ctx, "any_endpoint_group", load)
+
+
+async def endpoint_any(ctx: Context, *values: Any) -> tuple[int, list[str]]:
+    """The group ID "any" stands for, if one of these source/destination values is "any"."""
+    if "any" not in values:
+        return 0, []
+    return await any_endpoint_group(ctx)
+
+
 async def slot_checks(
     ctx: Context, match: dict[str, Any], slots: tuple[str, ...] = tuple(SLOTS)
 ) -> tuple[list[str], Check, dict[str, Any]]:
@@ -467,6 +554,10 @@ async def slot_checks(
             continue
         gtype = row.get("type")
         view[slot] = f"{row.get('display_name') or row.get('name')} (id {gid}, {gtype or 'no type'})"
+        if kind == "endpoint" and row.get("name") == ANY_ENDPOINT_GROUP and row.get("owner") == "system":
+            view[slot] = f"any ({view[slot]})"
+            if match[negate_field]:
+                blockers.append(f"{slot}: negating 'any' would match nothing")
         if kind == "endpoint" and (gtype in ZONE_TYPES or gtype in ("l4port", "timeschedule")):
             blockers.append(f"{slot}: group {gid} is a {gtype} group, not a source/destination group")
         elif kind == "port" and gtype != "l4port":
@@ -535,6 +626,7 @@ def analyze(
     new_key: tuple[float, float],
     *,
     exclude_rule_id: Any = None,
+    any_ids: frozenset[int] = frozenset(),
 ) -> tuple[list[str], list[str]]:
     """(blockers, predictions) for a rule placed at `new_key` = (policy position, rule sequence)
     among the site's policies in evaluation order. Blocks an exact duplicate of a user rule;
@@ -558,12 +650,12 @@ def analyze(
                     f"same match as policy {_label(policy)} "
                     f"({policy.get('type')}, action {rule.get('action')})"
                 )
-            elif key < new_key and covers(other, new_match):
+            elif key < new_key and covers(other, new_match, any_ids):
                 predictions.append(
                     f"would be shadowed by the earlier policy {_label(policy)} "
                     f"(action {rule.get('action')}): it matches everything this rule matches"
                 )
-            elif key > new_key and covers(new_match, other):
+            elif key > new_key and covers(new_match, other, any_ids):
                 predictions.append(
                     f"would shadow the later policy {_label(policy)} (action {rule.get('action')})"
                 )
@@ -695,7 +787,10 @@ async def _plan_create_policy(
     placement: str | None,
     before_policy_id: int | None,
     after_policy_id: int | None,
+    rks_states: list[str],
 ) -> Plan:
+    rks = {level: level in rks_states for level in RKS_LEVELS}
+    any_id, any_blockers = await endpoint_any(ctx, src_group, dst_group)
     match = requested_match(
         src_group,
         dst_group,
@@ -707,11 +802,14 @@ async def _plan_create_policy(
         dst_port_group_negate,
         src_zone_negate,
         dst_zone_negate,
+        any_endpoint=any_id,
     )
+    any_ids = frozenset({any_id} - {0})
     checks = list(await scope_checks(ctx, site_id=site_id))
     entries = await _site_entries(ctx, site_id)
     nested = await _nested(ctx, site_id)
     seq, where, blockers = _placement(nested, placement, before_policy_id, after_policy_id)
+    blockers += any_blockers
     slot_blockers, group_check, groups = await slot_checks(ctx, match)
     blockers += slot_blockers
     checks.append(group_check)
@@ -722,7 +820,7 @@ async def _plan_create_policy(
                 f"the site already has a policy named {policy.get('name')!r} (id {policy.get('policy_id')})"
             )
     insert_at = _flat_insert_index(entries, placement, before_policy_id, after_policy_id)
-    dup_blockers, predictions = analyze(entries, match, action, (insert_at, 0.0))
+    dup_blockers, predictions = analyze(entries, match, action, (insert_at, 0.0), any_ids=any_ids)
     blockers += dup_blockers
     where["sequence_number"] = seq
     index = await cluster_index(ctx)
@@ -751,6 +849,7 @@ async def _plan_create_policy(
         "disable_logging": False,
         "disable_log_throttling": False,
         "is_shadow_policy": False,
+        "rks": rks,
     }
     if description is not None:
         body["policy_description"] = description
@@ -772,6 +871,9 @@ async def _plan_create_policy(
         )
         rules = _rules_sorted(new)
         rule_ok = len(rules) == 1 and match_of(rules[0]) == match and rules[0].get("action") == action
+        stored_rks = new.get("rks") if isinstance(new.get("rks"), dict) else None
+        if stored_rks is not None:
+            rule_ok = rule_ok and {k: bool(stored_rks.get(k)) for k in RKS_LEVELS} == rks
         evidence: dict[str, Any] = {
             "policy_id": new.get("policy_id"),
             "position": position,
@@ -791,6 +893,7 @@ async def _plan_create_policy(
         "site": {"site_id": site_id, "site_name": site_name},
         "placement": where,
         "groups": groups,
+        "ransomware_kill_switch_levels": [level for level in RKS_LEVELS if rks[level]],
         SERVER_VALIDATION: await server_validation(ctx, site_id),
     }
     return Plan(
@@ -983,169 +1086,10 @@ async def _plan_update_policy(
         verify=verify,
         verify_with={"tool": "ztb_get_group_policy", "arguments": {"policy_id": policy_id}},
         warnings=(
-            "The policy PUT is set-based: its single rule is sent back unchanged. Whether ZTB keeps "
-            "the rule's rule_id is reported in evidence.",
+            "The policy PUT is set-based: its single rule is sent back unchanged, but ZTB replaces it "
+            "with a new rule (new rule_id, lab-verified). Rule IDs from earlier reads stop working; "
+            "evidence has rule_id_after.",
         ),
-    )
-
-
-# ---- create rule ----------------------------------------------------------------------------------
-
-
-def _rule_placement(
-    rules: list[dict[str, Any]], placement: str | None, before: int | None, after: int | None
-) -> tuple[int | None, dict[str, Any], list[str]]:
-    given = [p for p in (placement, before, after) if p is not None]
-    if len(given) != 1:
-        raise ToolError("Give exactly one of placement (top/bottom), before_rule_id or after_rule_id")
-    if placement == "top":
-        return 1, {"requested": "top"}, []
-    if placement == "bottom":
-        last = max((r.get("sequence_number") or 0 for r in rules), default=0)
-        return last + 1, {"requested": "bottom"}, []
-    anchor_id = before if before is not None else after
-    anchor = next((r for r in rules if r.get("rule_id") == anchor_id), None)
-    if anchor is None:
-        return (
-            None,
-            {"requested": f"next to rule {anchor_id}"},
-            [f"rule {anchor_id} is not a rule of this policy"],
-        )
-    seq = anchor.get("sequence_number") or 0
-    if before is not None:
-        return seq, {"requested": "before", "before_rule_id": anchor_id}, []
-    return seq + 1, {"requested": "after", "after_rule_id": anchor_id}, []
-
-
-async def _plan_create_rule(
-    ctx: Context,
-    policy_id: int,
-    action: str,
-    src_group: Any,
-    dst_group: Any,
-    dst_port_group: Any,
-    src_zone_group: Any,
-    dst_zone_group: Any,
-    src_group_negate: bool,
-    dst_group_negate: bool,
-    dst_port_group_negate: bool,
-    src_zone_negate: bool,
-    dst_zone_negate: bool,
-    log: bool,
-    placement: str | None,
-    before_rule_id: int | None,
-    after_rule_id: int | None,
-) -> Plan:
-    match = requested_match(
-        src_group,
-        dst_group,
-        dst_port_group,
-        src_zone_group,
-        dst_zone_group,
-        src_group_negate,
-        dst_group_negate,
-        dst_port_group_negate,
-        src_zone_negate,
-        dst_zone_negate,
-    )
-    entry = await _policy_entry(ctx, policy_id)
-    policy, rules = entry.get("policy") or {}, _rules_sorted(entry)
-    blockers = policy_blockers(policy)
-    seq, where, placement_blockers = _rule_placement(rules, placement, before_rule_id, after_rule_id)
-    blockers += placement_blockers
-    site, site_blockers, site_check = await site_of_policy(ctx, policy, rules)
-    blockers += site_blockers
-    slot_blockers, group_check, groups = await slot_checks(ctx, match)
-    blockers += slot_blockers
-    predictions: list[str] = []
-    entries: list[dict[str, Any]] = []
-    validation: dict[str, Any] | None = None
-    if site is not None:
-        entries = await _site_entries(ctx, site["site_id"])
-        position = next(
-            (i for i, e in enumerate(entries) if (e.get("policy") or {}).get("policy_id") == policy_id),
-            len(entries),
-        )
-        dup_blockers, predictions = analyze(entries, match, action, (float(position), (seq or 0) - 0.5))
-        blockers += dup_blockers
-        validation = await server_validation(ctx, site["site_id"])
-    existing_ids = {r.get("rule_id") for r in rules}
-    body = {
-        "policy_id": policy_id,
-        "site_id": (site or {}).get("site_id"),
-        "type": policy.get("type"),
-        "action": action,
-        "sequence_number": seq,
-        "src_group_id": match["src_group_id"],
-        "dst_group_id": match["dst_group_id"],
-        "src_port_group_id": 0,
-        "dst_port_group_id": match["dst_port_group_id"],
-        "src_zone_group_id": match["src_zone_group_id"],
-        "dst_zone_group_id": match["dst_zone_group_id"],
-        "ts_group_id": 0,
-        "src_group_negate": src_group_negate,
-        "dst_group_negate": dst_group_negate,
-        "dst_port_group_negate": dst_port_group_negate,
-        "src_zone_group_negate": src_zone_negate,
-        "dst_zone_group_negate": dst_zone_negate,
-        "log": log,
-    }
-
-    async def verify(ctx: Context, plan: Plan) -> Any:
-        fresh = _rules_sorted(await _policy_entry(ctx, policy_id))
-        new = [
-            r
-            for r in fresh
-            if r.get("rule_id") not in existing_ids and match_of(r) == match and r.get("action") == action
-        ]
-        if len(new) == 1:
-            ids = [r.get("rule_id") for r in fresh]
-            return readback(
-                "verified",
-                rule_id=new[0].get("rule_id"),
-                position=ids.index(new[0].get("rule_id")) + 1,
-                sequence_number=new[0].get("sequence_number"),
-            )
-        if not new and {r.get("rule_id") for r in fresh} == existing_ids:
-            return readback("failed")
-        return readback("unknown", new_rules=len(new))
-
-    current: dict[str, Any] = {
-        "policy": _preview_policy(policy),
-        "rules": [_preview_rule(r) for r in rules],
-        "site": site,
-        "placement": where | {"sequence_number": seq},
-        "groups": groups,
-    }
-    if validation is not None:
-        current[SERVER_VALIDATION] = validation
-    warnings = list(predictions)
-    if rules:
-        warnings.append(
-            f"the policy will have {len(rules) + 1} rules; ztb_update_group_policy only handles "
-            "single-rule policies"
-        )
-    return Plan(
-        tool="ztb_create_group_policy_rule",
-        action=f"add a {action} rule to policy {_label(policy)}",
-        method="POST",
-        path="/api/v2/group-policy-rules",
-        body=body,
-        current=current,
-        identity={
-            "policy": {k: policy.get(k) for k in POLICY_PREVIEW},
-            "rules": [_identity_of_rule(r) for r in rules],
-            "site": _site_identity(entries),
-            "groups": groups,
-        },
-        observed={"hit_count": entry.get("hit_count")},
-        targets=[policy_id],
-        tenant_ref=await tenant_of(ctx),
-        blockers=tuple(blockers),
-        checks=(site_check, group_check),
-        warnings=tuple(warnings),
-        verify=verify,
-        verify_with={"tool": "ztb_get_group_policy", "arguments": {"policy_id": policy_id}},
     )
 
 
@@ -1166,14 +1110,14 @@ def rule_put_raw(rule: dict[str, Any], *, policy_type: Any, site_id: Any) -> dic
     return raw
 
 
-def rule_put_values(changes: RulePatch) -> dict[str, Any]:
-    """The caller's changes in PUT names, "any" as group ID 0 (explicit nulls are kept, so
-    merge_update can reject them)."""
+def rule_put_values(changes: RulePatch, any_endpoint: int = 0) -> dict[str, Any]:
+    """The caller's changes in PUT names, "any" as group ID 0, or `any_endpoint` for source and
+    destination (explicit nulls are kept, so merge_update can reject them)."""
     out = {}
     for name, value in changes.model_dump(exclude_unset=True).items():
         put = RULE_PATCH_TO_PUT[name]
         if put.endswith("_id") and value is not None:
-            value = _slot_id(value)
+            value = _slot_id(value, any_endpoint if put in ENDPOINT_IDS else 0)
         out[put] = value
     return out
 
@@ -1184,14 +1128,16 @@ def _match_from_put(body: dict[str, Any]) -> dict[str, Any]:
 
 
 async def _plan_update_rule(ctx: Context, rule_id: int, changes: RulePatch) -> Plan:
-    values = rule_put_values(changes)
+    requested = changes.model_dump(exclude_unset=True)
+    any_id, any_blockers = await endpoint_any(ctx, requested.get("src_group"), requested.get("dst_group"))
+    values = rule_put_values(changes, any_id)
     body = await api_get(ctx, f"/api/v2/group-policy-rules/{seg(rule_id)}", hint=RULE_HINT)
     rule = result_of(body)
     if not isinstance(rule, dict) or not rule.get("rule_id"):
         raise ToolError(f"Rule {rule_id} not found. {RULE_HINT}")
     entry = await _policy_entry(ctx, _int(rule.get("policy_id")))
     policy, rules = entry.get("policy") or {}, _rules_sorted(entry)
-    blockers = policy_blockers(policy)
+    blockers = policy_blockers(policy) + any_blockers
     site, site_blockers, site_check = await site_of_policy(ctx, policy, [rule])
     blockers += site_blockers
     raw = rule_put_raw(rule, policy_type=policy.get("type"), site_id=(site or {}).get("site_id"))
@@ -1221,6 +1167,7 @@ async def _plan_update_rule(ctx: Context, rule_id: int, changes: RulePatch) -> P
             update.body.get("action"),
             (float(position), float(rule.get("sequence_number") or 0)),
             exclude_rule_id=rule.get("rule_id"),
+            any_ids=frozenset({any_id} - {0}),
         )
         blockers += dup_blockers
     before = match_of(rule)
@@ -1298,6 +1245,13 @@ async def _plan_reorder(ctx: Context, site_id: str, ordered_policy_ids: list[int
     users = [e for e in nested if not _is_module(e) and _slot_type(e) == "user"]
     names = {e.get("policy_id"): _slot_name(e) for e in users}
     current_order = [e.get("policy_id") for e in users]
+    repeated = sorted({pid for pid in current_order if current_order.count(pid) > 1}, key=str)
+    if repeated:
+        blockers.append(
+            "policy(ies) "
+            + ", ".join(names[p] for p in repeated)
+            + " have rules in more than one position of the site's order: reorder in the ZTB admin UI"
+        )
     missing = [pid for pid in current_order if pid not in ordered_policy_ids]
     extra = [pid for pid in ordered_policy_ids if pid not in names]
     if missing:
@@ -1307,7 +1261,7 @@ async def _plan_reorder(ctx: Context, site_id: str, ordered_policy_ids: list[int
         )
     if extra:
         blockers.append(f"not user policies of this site: {', '.join(str(p) for p in extra)}")
-    if not missing and not extra:
+    if not missing and not extra and not repeated:
         # A policy this tool may not change (template, recommender, shadow) must keep its position.
         for old, (entry, new_pid) in enumerate(zip(users, ordered_policy_ids, strict=True)):
             pid = entry.get("policy_id")
@@ -1438,6 +1392,7 @@ def register(mcp: MCPServer, options: WriteOptions) -> None:
         after_policy_id: Annotated[
             int | None, Field(ge=1, description="Insert after this user policy")
         ] = None,
+        rks_states: RksStates = ["green"],  # noqa: B006 - pydantic copies defaults
         dry_run: DryRun = False,
         expected_plan_id: ExpectedPlanId = None,
     ) -> WriteResult:
@@ -1445,8 +1400,9 @@ def register(mcp: MCPServer, options: WriteOptions) -> None:
         destination are required: a group ID (from ztb_list_groups) or "any". Give exactly one of
         placement (top/bottom), before_policy_id or after_policy_id (IDs from
         ztb_list_group_policies). Exact duplicates are refused; the preview adds a local
-        shadowing prediction and ZTB's policychecker output. Asks the user to confirm. Returns the
-        policy_id and its actual position in evidence."""
+        shadowing prediction and ZTB's policychecker output. rks_states sets the Ransomware Kill
+        Switch levels the policy is active at (default green only). Asks the user to confirm.
+        Returns the policy_id and its actual position in evidence."""
         return await execute(ctx, options, plan, answer, dry_run, expected_plan_id)
 
     @tool(mcp, TOOLS, destructive=True, idempotent=True)
@@ -1466,35 +1422,6 @@ def register(mcp: MCPServer, options: WriteOptions) -> None:
         """Change a user policy's metadata: name, description and logging flags. Its rule (match
         and action) is sent back unchanged; change it with ztb_update_group_policy_rule. Only
         single-rule user policies. Asks the user to confirm. ID from ztb_list_group_policies."""
-        return await execute(ctx, options, plan, answer, dry_run, expected_plan_id)
-
-    @tool(mcp, TOOLS, destructive=False, idempotent=False)
-    async def ztb_create_group_policy_rule(
-        ctx: Context,
-        policy_id: PolicyId,
-        action: Annotated[Action, Field(description="accept, reject, drop or skip")],
-        src_group: SrcGroup,
-        dst_group: DstGroup,
-        plan: Annotated[Plan, Resolve(_plan_create_rule)],
-        answer: confirmation(_plan_create_rule),
-        dst_port_group: PortGroup = "any",
-        src_zone_group: ZoneGroup = "any",
-        dst_zone_group: ZoneGroup = "any",
-        src_group_negate: Negate = False,
-        dst_group_negate: Negate = False,
-        dst_port_group_negate: Negate = False,
-        src_zone_negate: Negate = False,
-        dst_zone_negate: Negate = False,
-        log: Log = False,
-        placement: RulePlacement = None,
-        before_rule_id: Annotated[int | None, Field(ge=1, description="Insert before this rule")] = None,
-        after_rule_id: Annotated[int | None, Field(ge=1, description="Insert after this rule")] = None,
-        dry_run: DryRun = False,
-        expected_plan_id: ExpectedPlanId = None,
-    ) -> WriteResult:
-        """Add a rule to an existing user policy, enforced immediately. Same match fields as
-        ztb_create_group_policy; give exactly one of placement (top/bottom), before_rule_id or
-        after_rule_id. Asks the user to confirm. Returns the new rule_id in evidence."""
         return await execute(ctx, options, plan, answer, dry_run, expected_plan_id)
 
     @tool(mcp, TOOLS, destructive=True, idempotent=True)

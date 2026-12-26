@@ -5,8 +5,11 @@ and shadow (IdP or zone) groups are blockers. ZTB returns HTTP 406 on GET for mo
 which is a blocker too. Groups are tenant-wide (no site), and a member change applies at once at
 every site whose policies use the group, so updates and deletes show the referencing policies.
 
-Live-verified member formats (`member_attributes`): network `{ip_prefix: ["<cidr>"]}`, L4 port
-`{port_group: ["tcp:443"]}`, MAC `{macs: [...]}` (MAC format and port ranges unverified).
+Live-verified member formats (`member_attributes`, lab writes 2026-12-26): network
+`{ip_prefix: [cidr], ip_prefix_local: [cidr]}`, MAC `{macs: [mac], macs_local: [mac]}` (lowercase,
+colons), L4 port `{port_group: ["tcp:443", "udp:1000-2000"]}`. Network and MAC groups need both
+keys, kept equal: with the base key alone ZTB answers 200 but stores no members, and a PATCH with it
+alone empties the group. Renaming a group is refused by ZTB (HTTP 400), so updates change members only.
 No `from __future__ import annotations` (see _guard.py).
 """
 
@@ -29,6 +32,8 @@ TOOLS = ("ztb_create_group", "ztb_update_group", "ztb_delete_group")
 
 GroupType = Literal["network", "mac", "l4port"]
 MEMBER_KEY: dict[str, str] = {"network": "ip_prefix", "mac": "macs", "l4port": "port_group"}
+# Twin keys ZTB needs alongside MEMBER_KEY, always sent with the same list (see the module docstring).
+MIRROR_KEY: dict[str, str] = {"network": "ip_prefix_local", "mac": "macs_local"}
 MAX_MEMBERS = 1000
 GROUP_PAGE_SIZE = 1000
 MAX_GROUP_PAGES = 20
@@ -128,6 +133,26 @@ def _stored_members(group: dict[str, Any]) -> list[Any] | None:
     if members is None:
         return []
     return members if isinstance(members, list) else None
+
+
+def member_attributes(group_type: str, members: list[Any]) -> dict[str, list[Any]]:
+    """The `member_attributes` body for `members`: the member key plus its twin, if the type has one."""
+    out = {MEMBER_KEY[group_type]: list(members)}
+    if group_type in MIRROR_KEY:
+        out[MIRROR_KEY[group_type]] = list(members)
+    return out
+
+
+def _mirror_matches(group: dict[str, Any]) -> bool:
+    """Whether the stored twin key holds the same members as the member key (True if no twin)."""
+    group_type = str(group.get("type"))
+    if group_type not in MIRROR_KEY:
+        return True
+    attributes = _attributes(group) or {}
+    base, twin = attributes.get(MEMBER_KEY[group_type]), attributes.get(MIRROR_KEY[group_type])
+    if not isinstance(base, list) or not isinstance(twin, list):
+        return False
+    return {_member_key(group_type, m) for m in base} == {_member_key(group_type, m) for m in twin}
 
 
 # ---- reads --------------------------------------------------------------------------------------
@@ -279,21 +304,15 @@ async def _plan_create_group(
     ctx: Context, name: str, group_type: str, members: list[str], display_name: str | None
 ) -> Plan:
     wanted = normalize_members(group_type, members)
-    key = MEMBER_KEY[group_type]
     existing = await _group_by_name(ctx, name)
     blockers = []
     if existing is not None:
         blockers.append(f"a group named {name!r} already exists (group_id {existing.get('group_id')})")
-    warnings = []
-    if group_type == "network":
-        warnings.append(
-            "ip_prefix_local is not sent; whether ZTB derives it from ip_prefix is unverified (lab check)"
-        )
     body = {
         "name": name,
         "display_name": display_name or name,
         "type": group_type,
-        "member_attributes": {key: wanted},
+        "member_attributes": member_attributes(group_type, wanted),
     }
 
     async def verify(ctx: Context, plan: Plan) -> Any:
@@ -305,6 +324,7 @@ async def _plan_create_group(
             found.get("type") == group_type
             and stored is not None
             and {_member_key(group_type, m) for m in stored} == set(wanted)
+            and _mirror_matches(found)
         )
         return readback("verified" if same else "unknown", group_id=found.get("group_id"), members_match=same)
 
@@ -322,7 +342,6 @@ async def _plan_create_group(
         targets=[name],
         tenant_ref=await tenant_of(ctx),
         blockers=tuple(blockers),
-        warnings=tuple(warnings),
         verify=verify,
         verify_with={"tool": "ztb_list_groups", "arguments": {"search": name}},
         recovery=("Delete the group with ztb_delete_group if it is not wanted.",),
@@ -366,12 +385,11 @@ async def _plan_update_group(
     add: list[str] | None,
     remove: list[str] | None,
     replace: list[str] | None,
-    name: str | None,
 ) -> Plan:
     if replace is not None and (add or remove):
         raise ToolError("Give either replace, or add and/or remove, not both")
-    if not (add or remove or replace is not None or name):
-        raise ToolError("Nothing to change: give add, remove, replace or name")
+    if not (add or remove or replace is not None):
+        raise ToolError("Nothing to change: give add, remove or replace")
     group, status = await _group(ctx, group_id)
     refs, refs_check = await _referencing_policies(ctx, group_id)
     blockers = _editable_blockers(group, status, types=True)
@@ -391,8 +409,12 @@ async def _plan_update_group(
         if added or removed:
             key = MEMBER_KEY[group_type]
             attributes = _attributes(group) or {}
-            body["member_attributes"] = {key: new}
-            others = sorted(k for k in attributes if k != key)
+            body["member_attributes"] = member_attributes(group_type, new)
+            others = sorted(k for k in attributes if k not in body["member_attributes"])
+            if not _mirror_matches(group):
+                warnings.append(
+                    f"{MIRROR_KEY[group_type]} differs from {key} today; both are set to the new member list"
+                )
             if others:
                 warnings.append(
                     f"member_attributes keys {', '.join(others)} are not sent; whether ZTB recomputes "
@@ -403,12 +425,6 @@ async def _plan_update_group(
             if removed:
                 diff.append({"field": f"member_attributes.{key} (removed)", "before": removed, "after": None})
             diff.append({"field": "members_count", "before": len(stored), "after": len(new)})
-    if name and group is not None and name != group.get("name"):
-        clash = await _group_by_name(ctx, name)
-        if clash is not None and clash.get("group_id") != group_id:
-            blockers.append(f"a group named {name!r} already exists (group_id {clash.get('group_id')})")
-        body["name"] = name
-        diff.append({"field": "name", "before": group.get("name"), "after": name})
     if refs and body:
         names = sorted({str(r["name"]) for r in refs if r.get("name")})
         warnings.append(
@@ -431,17 +447,9 @@ async def _plan_update_group(
             now = {_member_key(group_type, m) for m in members}
             checks.append(
                 "done"
-                if now == {_member_key(group_type, m) for m in new}
+                if now == {_member_key(group_type, m) for m in new} and _mirror_matches(fresh)
                 else "before"
                 if now == {_member_key(group_type, m) for m in stored or []}
-                else "other"
-            )
-        if "name" in body:
-            checks.append(
-                "done"
-                if fresh.get("name") == body["name"]
-                else "before"
-                if fresh.get("name") == (group or {}).get("name")
                 else "other"
             )
         if checks and all(c == "done" for c in checks):
@@ -564,12 +572,11 @@ def register(mcp: MCPServer, options: WriteOptions) -> None:
         add: OptMembers = None,
         remove: OptMembers = None,
         replace: OptMembers = None,
-        name: Annotated[str | None, Field(pattern=NAME_PATTERN, description="New group name")] = None,
         dry_run: DryRun = False,
         expected_plan_id: ExpectedPlanId = None,
     ) -> WriteResult:
         """Change a user network, mac or l4port group: add and/or remove members, or replace the
-        whole member list, and optionally rename it. Removing a member that isn't there is refused.
+        whole member list (ZTB doesn't allow renaming a group). Removing a member that isn't there is refused.
         The change applies immediately wherever the group is used; the preview lists every
         referencing policy. Asks the user to confirm. IDs from ztb_list_groups."""
         return await execute(ctx, options, plan, answer, dry_run, expected_plan_id)

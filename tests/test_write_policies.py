@@ -11,12 +11,29 @@ from tests.conftest import SITE_ID
 from ztb_mcp.client import MAX_ATTEMPTS
 from ztb_mcp.tools.write._merge import merge_update
 from ztb_mcp.tools.write._support import constructed
-from ztb_mcp.tools.write.policies import RULE_CONTRACT, RulePatch, _RulePut, rule_put_raw, rule_put_values
+from ztb_mcp.tools.write.policies import (
+    MATCH_FIXED_IDS,
+    MATCH_IDS,
+    RULE_CONTRACT,
+    RulePatch,
+    _RulePut,
+    covers,
+    rule_put_raw,
+    rule_put_values,
+)
 
 pytestmark = pytest.mark.usefixtures("no_retry_sleep")
 
 SITES = {
     "result": {"count": 1, "rows": [{"id": SITE_ID, "name": "branch-1", "clusters": [{"cluster_id": 7}]}]}
+}
+# ZTB's built-in "any" for source/destination slots
+ALLOW_ALL = {
+    "group_id": 4,
+    "name": "System-Allow-All-Group",
+    "type": "network",
+    "owner": "system",
+    "member_attributes": {"ip_prefix": ["0.0.0.0/0"]},
 }
 GROUPS = {
     "result": [
@@ -26,6 +43,7 @@ GROUPS = {
         {"group_id": 31, "name": "lan", "type": "lan_zone"},
         {"group_id": 32, "name": "wan", "type": "wan_zone"},
         {"group_id": 41, "name": "office-hours", "type": "timeschedule"},
+        ALLOW_ALL,
     ]
 }
 
@@ -166,13 +184,13 @@ CHECKER = {
 }
 
 
-def wire(api, flat=None, nested=None, *, one=None):
+def wire(api, flat=None, nested=None, *, one=None, groups=GROUPS):
     """Routes for the site, groups and policy reads. `one` maps policy_id -> GET-one entry."""
     default_flat, default_nested = site_state()
     flat = default_flat if flat is None else flat
     nested = default_nested if nested is None else nested
     api.get("/api/v2/Site/").respond(json=SITES)
-    api.get("/api/v2/groups").respond(json=GROUPS)
+    api.get("/api/v2/groups").respond(json=groups)
     api.get("/api/v2/group-policies/policychecker").respond(json=CHECKER)
     routes = {
         "nested": api.get("/api/v2/group-policies", params={"format": "nested"}).respond(
@@ -199,7 +217,13 @@ CREATE = {"site_id": SITE_ID, "name": "allow-db", "action": "accept", "src_group
 
 async def test_policy_tools_are_registered(settings, transport):
     tools = await tool_schemas(settings, transport, "policies")
-    assert len(tools) == 6
+    assert set(tools) == {
+        "ztb_create_group_policy",
+        "ztb_update_group_policy",
+        "ztb_update_group_policy_rule",
+        "ztb_reorder_group_policies",
+        "ztb_delete_group_policy",
+    }  # no rule create: a second rule gets its own slot in the site's order (lab-verified)
     create = tools["ztb_create_group_policy"].input_schema
     assert {"src_group", "dst_group"} <= set(create["required"])  # wildcards are never a default
     for tool in tools.values():
@@ -248,9 +272,11 @@ async def test_create_policy_body_and_sequence(settings, api, transport, placeme
         "disable_logging": False,
         "disable_log_throttling": False,
         "is_shadow_policy": False,
+        "rks": {"green": True, "yellow": False, "orange": False, "red": False},
     }
     assert write.call_count == 1 and not others.called
     message = ask.messages[0]
+    assert "ransomware_kill_switch_levels" in message
     assert "server validation" in message and "unused group" in message
     assert result.structured_content["status"] == "applied"
 
@@ -613,94 +639,6 @@ async def test_update_policy_lost_response_reads_back(settings, api, transport):
     ).structured_content
     assert write.call_count == MAX_ATTEMPTS  # safe_to_repeat: client retries, then one read-back, no resend
     assert out["phase"] == "verified" and out["evidence"]["rule_id_kept"] is True
-
-
-# ---- create rule ------------------------------------------------------------------------------------
-
-
-async def test_create_rule_posts_with_the_parents_type_and_site(settings, api, transport):
-    flat, _ = site_state()
-    with_new = copy.deepcopy(flat[0])
-    with_new["policy_rules"].append(
-        rule(
-            1010,
-            101,
-            sequence_number=2,
-            action="drop",
-            src_group_id=12,
-            dst_group_id=11,
-            dst_group_negate=False,
-            dst_port_group_id=0,
-            src_zone_group_id=0,
-            src_zone_negate=False,
-        )
-    )
-    routes = wire(api)
-    routes[101].mock(
-        side_effect=lambda r: httpx.Response(200, json={"result": with_new if write.called else flat[0]})
-    )
-    write = api.post("/api/v2/group-policy-rules").respond(201, json={"result": {}})
-    others = other_writes(api)
-    out = (
-        await run(
-            settings,
-            transport,
-            "ztb_create_group_policy_rule",
-            {"policy_id": 101, "action": "drop", "src_group": 12, "dst_group": 11, "placement": "bottom"},
-            elicitation=prompt(),
-        )
-    ).structured_content
-    assert sent(write) == {
-        "policy_id": 101,
-        "site_id": SITE_ID,
-        "type": "user",
-        "action": "drop",
-        "sequence_number": 2,
-        "src_group_id": 12,
-        "dst_group_id": 11,
-        "src_port_group_id": 0,
-        "dst_port_group_id": 0,
-        "src_zone_group_id": 0,
-        "dst_zone_group_id": 0,
-        "ts_group_id": 0,
-        "src_group_negate": False,
-        "dst_group_negate": False,
-        "dst_port_group_negate": False,
-        "src_zone_group_negate": False,
-        "dst_zone_group_negate": False,
-        "log": False,
-    }
-    assert write.call_count == 1 and not others.called
-    assert out["phase"] == "verified" and out["evidence"]["rule_id"] == 1010
-    assert any("2 rules" in w for w in out["warnings"])
-
-
-async def test_create_rule_on_a_global_policy_is_blocked(settings, api, transport):
-    wire(api)
-    others = other_writes(api)
-    out = (
-        await run(
-            settings,
-            transport,
-            "ztb_create_group_policy_rule",
-            {"policy_id": 201, "action": "drop", "src_group": 12, "dst_group": 11, "placement": "top"},
-        )
-    ).structured_content
-    assert out["phase"] == "blocked" and not others.called
-
-
-async def test_create_rule_lost_response_is_not_resent(settings, api, transport):
-    wire(api)
-    write = api.post("/api/v2/group-policy-rules").mock(side_effect=httpx.ReadTimeout("lost"))
-    result = await run(
-        settings,
-        transport,
-        "ztb_create_group_policy_rule",
-        {"policy_id": 101, "action": "drop", "src_group": 12, "dst_group": 11, "placement": "bottom"},
-        elicitation=prompt(),
-    )
-    assert result.is_error and "not applied" in text(result)  # the read-back found no new rule
-    assert write.call_count == 1
 
 
 # ---- update rule ------------------------------------------------------------------------------------
@@ -1130,3 +1068,207 @@ async def test_update_rule_keeps_dst_app_segment_id_a_string(settings, api, tran
         elicitation=prompt(),
     )
     assert sent(write)["dst_app_segment_id"] == segment
+
+
+# ---- "any" source/destination (lab-verified: group ID 0 there makes the policy POST answer 500) --
+
+
+async def test_create_policy_any_endpoint_is_the_built_in_allow_all_group(settings, api, transport):
+    wire(api)
+    write = api.post("/api/v2/group-policies").respond(201, json={"result": {"policy": {"policy_id": 555}}})
+    ask = prompt()
+    result = await run(
+        settings,
+        transport,
+        "ztb_create_group_policy",
+        {**CREATE, "dst_group": "any", "dst_port_group": "any", "placement": "bottom"},
+        elicitation=ask,
+    )
+    body = sent(write)
+    assert body["src_group_id_set"] == [11] and body["dst_group_id_set"] == [4]
+    assert body["dst_port_group_id"] == 0  # ports and zones keep 0
+    assert "any (System-Allow-All-Group (id 4" in ask.messages[0]
+    assert result.structured_content["status"] == "applied"
+
+
+@pytest.mark.parametrize(
+    "groups",
+    [
+        {"result": [g for g in GROUPS["result"] if g["group_id"] != 4]},
+        {
+            "result": [
+                *GROUPS["result"][:-1],
+                {**ALLOW_ALL, "member_attributes": {"ip_prefix": ["10.0.0.0/8"]}},
+            ]
+        },
+        {"result": [*GROUPS["result"][:-1], {**ALLOW_ALL, "owner": "user"}]},
+        {"result": [*GROUPS["result"], {**ALLOW_ALL, "group_id": 5}]},
+    ],
+)
+async def test_create_policy_any_endpoint_blocks_without_a_valid_allow_all_group(
+    settings, api, transport, groups
+):
+    wire(api, groups=groups)
+    others = other_writes(api)
+    ask = prompt()
+    out = (
+        await run(
+            settings,
+            transport,
+            "ztb_create_group_policy",
+            {**CREATE, "src_group": "any", "placement": "bottom"},
+            elicitation=ask,
+        )
+    ).structured_content
+    assert out["phase"] == "blocked" and any("System-Allow-All-Group" in b for b in out["blockers"])
+    assert not others.called and not ask.messages
+
+
+async def test_negating_any_endpoint_is_blocked(settings, api, transport):
+    wire(api)
+    others = other_writes(api)
+    out = (
+        await run(
+            settings,
+            transport,
+            "ztb_create_group_policy",
+            {**CREATE, "dst_group": "any", "dst_group_negate": True, "placement": "bottom"},
+        )
+    ).structured_content
+    assert out["phase"] == "blocked" and any("negating 'any'" in b for b in out["blockers"])
+    assert not others.called
+
+
+async def test_update_rule_any_endpoint_is_the_allow_all_group(settings, api, transport):
+    rule_routes(api)
+    write = api.put("/api/v2/group-policy-rules/1001").respond(json={})
+    await run(
+        settings,
+        transport,
+        "ztb_update_group_policy_rule",
+        {"rule_id": 1001, "changes": {"src_group": "any"}},
+        elicitation=prompt(),
+    )
+    assert sent(write) == EXPECTED_RULE_BODY | {"src_group_id": 4}
+
+
+def test_allow_all_group_counts_as_a_wildcard_in_the_shadowing_prediction():
+    wide = {k: 0 for k in MATCH_IDS + MATCH_FIXED_IDS} | {"src_group_id": 4, "dst_group_id": 4}
+    narrow = wide | {"src_group_id": 11, "dst_group_id": 12}
+    assert covers(wide, narrow, frozenset({4})) and not covers(wide, narrow)
+
+
+# ---- Ransomware Kill Switch levels (lab-verified: a policy POST without one is HTTP 400) ---------
+
+
+def _created_entry(rks):
+    return {
+        "policy_id": 555,
+        "name": "allow-db",
+        "is_module": False,
+        "sequence_number": 3,
+        "policy": policy(555, "allow-db"),
+        "rks": rks,
+        "policy_rules": [
+            rule(
+                5001,
+                555,
+                dst_group_negate=False,
+                dst_port_group_id=0,
+                src_zone_group_id=0,
+                src_zone_negate=False,
+            )
+        ],
+    }
+
+
+@pytest.mark.parametrize(
+    ("stored", "phase"),
+    [
+        ({"green": False, "yellow": False, "orange": True, "red": True}, "verified"),
+        ({"green": True, "yellow": False, "orange": False, "red": False}, "accepted"),
+    ],
+)
+async def test_create_policy_sends_the_given_rks_levels_and_checks_them(
+    settings, api, transport, stored, phase
+):
+    _flat, nested = site_state()
+    after = nested[:2] + [_created_entry(stored)] + nested[2:]
+    routes = wire(api)
+    routes["nested"].mock(
+        side_effect=lambda r: httpx.Response(200, json={"result": after if write.called else nested})
+    )
+    write = api.post("/api/v2/group-policies").respond(201, json={"result": {}})
+    out = (
+        await run(
+            settings,
+            transport,
+            "ztb_create_group_policy",
+            {**CREATE, "placement": "bottom", "rks_states": ["red", "orange"]},
+            elicitation=prompt(),
+        )
+    ).structured_content
+    assert sent(write)["rks"] == {"green": False, "yellow": False, "orange": True, "red": True}
+    assert out["phase"] == phase
+
+
+@pytest.mark.parametrize("rks_states", [[], ["blue"], "green"])
+async def test_create_policy_rejects_bad_rks_levels(settings, api, transport, rks_states):
+    wire(api)
+    others = other_writes(api)
+    result = await run(
+        settings,
+        transport,
+        "ztb_create_group_policy",
+        {**CREATE, "placement": "bottom", "rks_states": rks_states},
+    )
+    assert result.is_error and not others.called
+
+
+async def test_reorder_blocks_a_policy_listed_in_more_than_one_slot(settings, api, transport):
+    """A policy with two rules has two slots in the site order (lab-verified): no clean reorder."""
+    flat, nested = site_state()
+    second = copy.deepcopy(nested[0]) | {"sequence_number": 3}
+    nested = nested[:2] + [second] + nested[2:]
+    for i, entry in enumerate(nested):
+        if i > 2 and entry.get("sequence_number"):
+            entry["sequence_number"] += 1
+    wire(api, nested=nested)
+    others = other_writes(api)
+    out = (
+        await run(
+            settings,
+            transport,
+            "ztb_reorder_group_policies",
+            {"site_id": SITE_ID, "ordered_policy_ids": [102, 101]},
+        )
+    ).structured_content
+    assert out["phase"] == "blocked" and any("more than one position" in b for b in out["blockers"])
+    assert not others.called
+
+
+async def test_update_policy_reports_the_new_rule_id_ztb_assigns(settings, api, transport):
+    """ZTB replaces the rule on a policy PUT (lab-verified): same match, new rule_id."""
+    flat, _ = site_state()
+    stored = {**flat[0], "rks": {"green": True, "orange": False, "red": False, "yellow": False}}
+    updated = copy.deepcopy(stored)
+    updated["policy"]["policy_description"] = "web tier"
+    updated["policy_rules"][0]["rule_id"] = 9001
+    routes = wire(api)
+    routes[101].mock(
+        side_effect=lambda r: httpx.Response(200, json={"result": updated if write.called else stored})
+    )
+    write = api.put("/api/v2/group-policies/101").respond(json={})
+    ask = prompt()
+    out = (
+        await run(
+            settings,
+            transport,
+            "ztb_update_group_policy",
+            {"policy_id": 101, "description": "web tier"},
+            elicitation=ask,
+        )
+    ).structured_content
+    assert out["phase"] == "verified"
+    assert out["evidence"]["rule_id_kept"] is False and out["evidence"]["rule_id_after"] == 9001
+    assert "new rule_id" in ask.messages[0]
