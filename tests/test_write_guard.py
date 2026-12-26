@@ -489,6 +489,12 @@ async def test_scope_checks(settings, api):
         ("POST", "/api/v3/settings/gwimages/8.1/files"),
         ("PATCH", "/api/v2/alarm/bulkAcknowledgeAll"),
         ("POST", "/api/v3/api-key-auth/list"),
+        ("PATCH", "/api/v2/groups/name/web-servers"),
+        ("DELETE", "/api/v2/groups/name/web-servers"),
+        ("PUT", "/api/v2/group-policies/name/allow-web"),
+        ("DELETE", "/api/v2/group-policies/name/allow-web"),
+        ("DELETE", "/api/v3/templates/tpl-1/policies"),
+        ("PUT", "/api/v2/integrations/global/private-dns-servers"),
     ],
 )
 def test_denylisted_requests(method, path):
@@ -504,6 +510,17 @@ def test_denylisted_requests(method, path):
         ("PATCH", "/api/v2/alarm/bulkAcknowledge"),
         ("POST", "/api/v2/group-policies/resequence"),
         ("PUT", "/api/v2/cluster/ntp-servers/7"),
+        ("GET", "/api/v2/groups/name/web-servers"),  # a lookup, not a write
+        ("PATCH", "/api/v2/groups/5"),
+        ("POST", "/api/v2/groups"),
+        ("POST", "/api/v2/group-policies"),
+        ("DELETE", "/api/v2/group-policies/5"),
+        ("POST", "/api/v2/group-policy-rules"),
+        ("POST", "/api/v2/cluster/ntp-servers"),
+        ("PUT", "/api/v2/Site/11111111-1111-1111-1111-111111111111"),
+        ("PUT", "/api/v2/Network/update/net-1"),
+        ("POST", "/api/v2/Network/reserveIPByNetwork/net-1"),
+        ("PUT", "/api/v3/pbr/interface-monitoring"),
     ],
 )
 def test_allowed_requests(method, path):
@@ -742,3 +759,17 @@ def test_seg_rejects_dot_segments(value):
 
     with pytest.raises(ToolError):
         seg(value)
+
+
+# ---- volatile observations ------------------------------------------------------------------------
+
+
+async def test_observed_values_are_returned_but_never_asked_or_hashed(settings, api):
+    async with ZTBClient(settings) as client:
+        plan = put_plan(await tenant(client), confirm=True, observed={"hit_count": 98765})
+        moved = dataclasses.replace(plan, observed={"hit_count": 98766})
+        out = await execute(fake_ctx(client), OPTIONS, plan, NO_PROMPT, True)
+    assert out["observed"] == {"hit_count": 98765}
+    assert plan.plan_id == moved.plan_id  # a moving counter is not drift
+    assert _guard.confirmation_message(plan) == _guard.confirmation_message(moved)
+    assert "98765" not in _guard.confirmation_message(plan)

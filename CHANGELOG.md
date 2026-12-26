@@ -7,6 +7,19 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-26
+
+### Added
+- Write group `groups`: `ztb_create_group`, `ztb_update_group` (add, remove or replace members) and `ztb_delete_group`, for user network, MAC and L4 port groups. Members are validated per type, system, hidden, shadow and recommender groups are refused, and a group still referenced by a policy or nested in another group can't be deleted. Update previews list every referencing policy.
+- Write group `policies`: `ztb_create_group_policy`, `ztb_update_group_policy` (name, description, logging), `ztb_update_group_policy_rule`, `ztb_reorder_group_policies` and `ztb_delete_group_policy`, for site user policies. Wildcards must be given as `"any"` (for source and destination: ZTB's built-in `System-Allow-All-Group`), new policies take Ransomware Kill Switch levels (`rks_states`, default green), group types are checked per slot, exact duplicate rules are refused, and previews add a local shadowing prediction (`prediction (local)`) and ZTB's policychecker output (`server validation`). A new policy's result reports its `policy_id` and actual position.
+- Write group `configuration`: `ztb_set_cluster_ntp_servers`, `ztb_update_site_settings`, `ztb_update_dns_settings` (site or network), `ztb_update_network_dhcp` and `ztb_update_interface_monitoring`. Updates send back every field they don't change; a site update is refused when the site's clusters disagree on NAT, hub or route-sharing settings.
+- Write results carry the read-back in `evidence`: `persisted`, and `deployment` (always "not observable via the ZTB API").
+- Write results can carry `observed`: values that change on their own, such as hit counts, which are kept out of the confirmation prompt and the plan ID.
+
+### Changed
+- `ztb_list_group_policies` describes its order as the evaluation order (user, then global, then system policies), which is now verified against ZTB's per-site sequence numbers.
+- Write tools refuse requests that address groups or policies by name, a template's bulk policy delete, and the tenant-wide private DNS setting.
+
 ## [0.3.0] - 2026-12-26
 
 ### Added
@@ -80,7 +93,8 @@ First release.
 - `ztb-mcp --version`. The version is read from `pyproject.toml`.
 - MIT license.
 
-[Unreleased]: https://github.com/sbchr90/ztb-mcp/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/sbchr90/ztb-mcp/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/sbchr90/ztb-mcp/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/sbchr90/ztb-mcp/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/sbchr90/ztb-mcp/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/sbchr90/ztb-mcp/releases/tag/v0.1.0

@@ -35,7 +35,16 @@ _BY_METHOD: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
         ("PUT", r"^/api/v3/settings/?$"),  # tenant-wide settings, carries API tokens and passwords
         ("PUT", r"^/api/v2/group-membership/?$"),
         ("POST", r"/vrrp/vrrpstatus"),  # gateways report their VRRP state here
+        ("DELETE", r"^/api/v3/templates/[^/]+/policies/?$"),  # every listed policy of a template
+        ("PUT", r"^/api/v2/integrations/global/private-dns-servers/?$"),  # tenant-wide DNS
     )
+)
+# Writes addressed by name: names aren't unique identifiers (ZTB answers them inconsistently), so
+# write tools address groups and policies by ID only.
+_BY_METHOD += tuple(
+    (method, re.compile(pattern, re.IGNORECASE))
+    for method in ("POST", "PUT", "PATCH", "DELETE")
+    for pattern in (r"^/api/v[23]/groups/name/", r"^/api/v2/group-policies/name/")
 )
 
 

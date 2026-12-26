@@ -4,7 +4,7 @@
 
 A [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server for the **Zscaler Zero Trust Branch (ZTB)** API, read-only by default. It lets AI assistants such as Claude Code and Codex answer questions about a ZTB tenant: sites, gateways, HA and routing state, tunnels, telemetry, alarms, devices, segmentation policies and Policy Recommender output.
 
-> **Status:** read-only by default. Started without flags, no tool can change your ZTB configuration. Opt-in [write tools](#write-tools-opt-in) for triage (alarms, compromised devices, Policy Recommender decisions) can be enabled per group or per tool, and impactful changes ask you to confirm.
+> **Status:** read-only by default. Started without flags, no tool can change your ZTB configuration. Opt-in [write tools](#write-tools-opt-in) for triage (alarms, compromised devices, Policy Recommender decisions), groups, segmentation policies and configuration (NTP, site and network DNS, DHCP, WAN link monitoring) can be enabled per group or per tool, and impactful changes ask you to confirm.
 
 ## What you can ask
 
@@ -56,7 +56,7 @@ There are 35 read tools, all annotated `readOnlyHint`, plus opt-in [write tools]
 | | `ztb_list_group_recommendations`, `ztb_get_group_recommendation` | Suggested device and port groups |
 | | `ztb_get_recommendation_metrics` | Recommender counts by status and pending membership changes |
 
-In policy rules, each group reference shows as `"<name> (id N)"` next to the typed ID (`src_group_id` and so on). A wildcard (ZTB stores it as ID 0) is listed in the rule's `any`; an ID no group was found for is listed in `unresolved`, and the response's `complete` is then `false`. ZTB rules have no enabled/disabled flag. Policies have no sequence field, so their evaluation order is taken to be the order the API lists them in.
+In policy rules, each group reference shows as `"<name> (id N)"` next to the typed ID (`src_group_id` and so on). A wildcard (ZTB stores it as ID 0) is listed in the rule's `any`; an ID no group was found for is listed in `unresolved`, and the response's `complete` is then `false`. ZTB rules have no enabled/disabled flag. Policies are listed in evaluation order: user policies first, then global, then system ones (verified against the sequence numbers ZTB keeps per site).
 
 ## Requirements
 
@@ -143,6 +143,7 @@ Write tools are **off by default** and invisible to the agent until you enable t
 
 ```sh
 uv run ztb-mcp --enable-write-tools triage
+uv run ztb-mcp --enable-write-tools triage,groups,policies
 uv run ztb-mcp --enable-write-tools ztb_acknowledge_alarms,ztb_snooze_policy_recommendations
 ```
 
@@ -157,6 +158,21 @@ uv run ztb-mcp --enable-write-tools ztb_acknowledge_alarms,ztb_snooze_policy_rec
 | | `ztb_snooze_policy_recommendations` | Postpone recommendations for 1–365 days | no |
 | | `ztb_approve_group_recommendation` | Push a recommended allow group to ZTB | yes |
 | | `ztb_reject_group_recommendation` | Dismiss a group recommendation permanently | yes |
+| `groups` | `ztb_create_group` | Create a network, MAC or L4 port group (members validated, name must be free) | yes |
+| | `ztb_update_group` | Add, remove or replace a user group's members (ZTB doesn't allow renaming); lists the policies it affects | yes |
+| | `ztb_delete_group` | Delete a user group no policy references | yes |
+| `policies` | `ztb_create_group_policy` | Create a site user policy (one rule) at the top, bottom, or before/after another policy, active at the Ransomware Kill Switch levels you pick (default green) | yes |
+| | `ztb_update_group_policy` | Change a policy's name, description or logging flags; its rule is sent back unchanged (ZTB gives it a new rule ID) | yes |
+| | `ztb_update_group_policy_rule` | Change a rule's action, groups, negation flags or logging | yes |
+| | `ztb_reorder_group_policies` | Put a site's user policies in a new order | yes |
+| | `ztb_delete_group_policy` | Delete a user policy and its rules | yes |
+| `configuration` | `ztb_set_cluster_ntp_servers` | Replace a cluster's NTP server list | yes |
+| | `ztb_update_site_settings` | Change a site's display name, DNS servers, DNS over HTTPS or DNS-proxy dynamic DNS | yes |
+| | `ztb_update_dns_settings` | Set the DNS servers of a site or of one network (VLAN) | yes |
+| | `ztb_update_network_dhcp` | Change a network's DHCP service or DHCP profile | yes |
+| | `ztb_update_interface_monitoring` | Change a gateway interface's WAN monitoring probe and retries | yes |
+
+Group and policy tools only touch objects you own: user groups of type network, MAC or L4 port, and site user policies that aren't part of a policy module, a template, the Policy Recommender or a shadow policy. Everything else is refused with a blocker. Policy tools take an explicit `"any"` for a wildcard group (source and destination have no default; there it means ZTB's built-in `System-Allow-All-Group`, as in ZTB's own policies), refuse an exact duplicate of an existing rule, and add two labelled extras to the preview: a **prediction (local)** of rules the new one would shadow or be shadowed by (groups compared by ID, not by members), and ZTB's own **server validation** (`policychecker`) of the site as it is now. Cluster-level DNS isn't offered: ZTB changes it only through the full cluster update, which also carries HA switchover and upgrade settings. Two more things are deliberately missing: adding a rule to an existing policy (ZTB evaluates each extra rule in its own slot of the site's order, so it can land ahead of other policies; create another policy instead) and DHCP reservations (ZTB can add them but not remove them, and doesn't read them back).
 
 How they protect your tenant:
 - **Confirmation by you, not the model.** Impactful tools show a confirmation prompt (MCP *elicitation*) before anything is sent. The server builds it from a fresh read of the affected objects, plus the exact request and its plan ID. If you decline, nothing changes and the tool tells the agent not to retry. After you confirm, the server reads the objects again and sends nothing if they changed while you were reading.
@@ -164,13 +180,14 @@ How they protect your tenant:
 - **Fails closed.** If your MCP client can't show confirmation prompts, these tools refuse to run. Claude Code and Codex support them. If yours doesn't, or its prompts don't work, start the server with `--write-confirmation client`. The server then relies on your client's own per-tool approval prompt, which shows only the tool arguments, not the server's preview. Don't combine that with auto-approving the tools.
 - **Dry run and plan ID.** Every write tool takes `dry_run: true`, which returns the planned request, the current state and a `plan_id` without changing anything. Passing that `plan_id` back as `expected_plan_id` makes the real call refuse to run if anything in the plan changed: the target state, the request or the tenant. ZTB has no revisions or ETags, so this is a read-compare-write check with a short race window. It adds to your confirmation; it never replaces it.
 - **Blocked, not guessed.** A plan with blockers (a failed or incomplete check, a different tenant than the plan was built for, a forbidden endpoint) or one that is already satisfied (`no_change`) sends nothing. Unknown tool arguments are rejected, so a misspelt field can't silently drop part of a change.
+- **Only what you change.** Updates read the stored object, change only the fields you set and send everything else back as it was; the preview and the result show only the field-level `diff`. A field that is missing from ZTB's answer, masked, or (for site settings) different between the site's clusters blocks the update instead of being guessed.
 - **Checked targets.** IDs are looked up first: an unknown ID stops the call before anything is sent. Each call accepts at most 100 IDs, and endpoints that act on "all" items are never used.
-- **No blind retries.** A request that may have reached ZTB is never sent twice automatically unless repeating it is harmless (ignoring an already ignored alarm). If the response is lost, the tool reads the target back instead: it reports the change as `verified`, as not applied, or as unknown, with an `operation_id` and the read tool to check with.
+- **No blind retries.** A request that may have reached ZTB is never sent twice automatically unless repeating it is harmless (ignoring an already ignored alarm, or an update that sets complete values). If the response is lost, the tool reads the target back instead: it reports the change as `verified`, as not applied, or as unknown, with an `operation_id` and the read tool to check with.
 - **Audit log.** Each write call logs one JSON line to stderr, whatever `--log-level` is set to: time, operation ID, tenant reference, tool, method, path, target IDs, plan ID and phase. It never contains the request body.
 
-Every result keeps its `status` (`applied`, `dry_run` or `cancelled`) and adds a `phase` that says what happened: `preview`, `blocked`, `no_change`, `cancelled`, `accepted`, `verified` (a fresh read shows the change) or `partial`. It also carries `plan_id`, `operation_id`, `tenant_ref`, `targets`, and where available `warnings`, `diff`, `results` and `verify_with`. ZTB applies configuration changes immediately (there is no staging or commit), so `mode` is `immediate`.
+Every result keeps its `status` (`applied`, `dry_run` or `cancelled`) and adds a `phase` that says what happened: `preview`, `blocked`, `no_change`, `cancelled`, `accepted`, `verified` (a fresh read shows the change) or `partial`. It also carries `plan_id`, `operation_id`, `tenant_ref`, `targets`, and where available `warnings`, `diff`, `results`, `evidence` and `verify_with`. Values that change on their own, such as policy hit counts or live link telemetry, are returned as `observed` but kept out of the confirmation and the plan ID. ZTB applies configuration changes immediately (there is no staging or commit), so `mode` is `immediate`. After a change the tool reads the object back: `evidence.persisted` says whether ZTB stored the new values (for new objects, `evidence` also has the new ID), and `evidence.deployment` is always `not observable via the ZTB API`, because ZTB doesn't report when gateways have applied a change.
 
-Group names reserved for later write tools: `configuration`, `groups`, `policies`, `routing`, `upgrades`, `recovery` and `diagnostics`. A group becomes usable only when it has tools.
+Group names reserved for later write tools: `routing`, `upgrades`, `recovery` and `diagnostics`. A group becomes usable only when it has tools.
 
 With a client, add the flag to the server command, for example:
 ```sh
@@ -266,7 +283,8 @@ Notes:
 ```sh
 uv run pytest                                   # unit tests and in-process MCP tests (mocked ZTB API)
 uv run pytest tests/test_tools_alarms.py -k summarize   # a subset
-uv run pytest -m live -s                        # every tool once against your real tenant (needs .env)
+uv run pytest -m live -s                        # every read tool once against your real tenant (needs .env)
+ZTB_LAB_SITE_ID=<uuid> uv run pytest -m live_write -s   # writes on a lab site: ztb-mcp-test-* objects + one NTP change, all undone
 uv run python scripts/tool_protocol.py          # input/output protocol of every tool -> protocols/ (git-ignored)
 uv run ruff format . && uv run ruff check --fix .
 ```
@@ -279,12 +297,14 @@ src/ztb_mcp/
   config.py     settings from environment variables / .env
   client.py     ZTB API client: login, token refresh, retries, TLS, errors
   shaping.py    redaction, field trimming and the common list format
-  tools/        one module per area (sites, gateways, routing, telemetry, alarms,
+  tools/        one module per area (connection, sites, gateways, routing, telemetry, alarms,
                 devices, policies, recommendations); _common.py has shared helpers
   denylist.py   requests no write tool may ever send (mass, settings, machine-to-machine)
-  tools/write/  opt-in write tools; _guard.py: gating, confirmation, plan IDs, blockers,
-                dry run, read-back, audit; _merge.py: read-modify-write updates
-tests/          respx-mocked tests per tool area, plus test_live.py
+  tools/write/  opt-in write tools (triage, groups, policies, configuration); _guard.py:
+                gating, confirmation, plan IDs, blockers, dry run, read-back, audit;
+                _merge.py: read-modify-write updates; _support.py: shared validators
+tests/          respx-mocked tests per tool area and write group, plus test_live.py and
+                test_live_writes.py (lab site only, deselected by default)
 scripts/        check_auth.py (live login check), find_endpoint.py (search the API spec),
                 tool_protocol.py (live input/output protocol of every tool)
 ```
@@ -299,7 +319,7 @@ To add a tool:
 
 ## Roadmap
 
-- More write tool groups, using the same opt-in and confirmation model: device inventory, operational actions (HA switchover, ransomware kill state, upgrades, speed tests), groups and policies, and network config (VLANs, BGP peers, static routes).
+- More write tool groups, using the same opt-in and confirmation model: routing and network config (VLANs, BGP peers, static routes), operational actions (HA switchover, upgrades, speed tests), and device inventory. Network read tools and a configuration snapshot/diff come with them.
 - Workflow tools that answer a whole question in one call, e.g. a site health report.
 - MCP prompts and resources.
 - Authentication for the HTTP transport, and `uvx` packaging. (A local Docker image is done: see [Run with Docker](#run-with-docker).)

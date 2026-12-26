@@ -60,3 +60,13 @@ def call(settings, transport):
 def query(route, n: int = 0) -> dict:
     """The query params of the n-th request a respx route received."""
     return dict(route.calls[n].request.url.params)
+
+
+@pytest.fixture
+def no_retry_sleep(monkeypatch):
+    """Client retries without the back-off delay (for tests of retried requests)."""
+
+    async def no_sleep(_seconds):
+        return None
+
+    monkeypatch.setattr("ztb_mcp.client.asyncio.sleep", no_sleep)
