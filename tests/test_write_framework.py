@@ -448,7 +448,7 @@ FORBIDDEN_IN_WRITE_TOOLS = (
     "/api/v3/pub/",
     "reset-kibana-credentials",
     # machine-to-machine and release distribution
-    "bgpstatusall",
+    "bgpstatus",
     "updateVrrpState",
     "ipsec-status",
     "execute-cmd",
@@ -461,6 +461,16 @@ FORBIDDEN_IN_WRITE_TOOLS = (
     "/templates/",
     "group-membership",
     "private-dns-servers",
+    # undocumented or unrecoverable operations (PR C review)
+    "cluster/restore",
+    "cluster/download",
+    "Gateway/upgrade",
+    "sw_image_update",
+    "initiateFailOpen",
+    "Network/enforcement",
+    "state-transition",
+    "/Ospf/config/",
+    "importexport",
 )
 
 

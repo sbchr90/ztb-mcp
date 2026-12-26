@@ -189,6 +189,7 @@ class Verification:
     phase: Literal["verified", "failed", "partial", "unknown"]
     evidence: Any = None
     results: list[dict[str, Any]] | None = None
+    created_ids: list[Any] | None = None  # IDs of objects a create made, found by the read-back
 
 
 @dataclass(frozen=True)
@@ -801,6 +802,7 @@ async def _send_one(ctx: Context, plan: Plan, operation_id: str) -> WriteResult:
                 operation_id,
                 results=verification.results,
                 evidence=verification.evidence,
+                created_ids=verification.created_ids,
                 message=f"{exc}. The response was lost, but a fresh read shows the change was applied "
                 "(phase verified/partial). It was not sent again; do not resend.",
             )
@@ -826,6 +828,7 @@ async def _send_one(ctx: Context, plan: Plan, operation_id: str) -> WriteResult:
         response=clean(response),
         results=verification.results if verification else None,
         evidence=verification.evidence if verification else None,
+        created_ids=verification.created_ids if verification else None,
     )
     if body is not None and plan.show_body:
         out["request"]["body"] = redact(body)  # what was actually sent

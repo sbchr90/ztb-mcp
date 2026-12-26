@@ -2,9 +2,9 @@
 
 [![CI](https://github.com/sbchr90/ztb-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/sbchr90/ztb-mcp/actions/workflows/ci.yml)
 
-A [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server for the **Zscaler Zero Trust Branch (ZTB)** API, read-only by default. It lets AI assistants such as Claude Code and Codex answer questions about a ZTB tenant: sites, gateways, HA and routing state, tunnels, telemetry, alarms, devices, segmentation policies and Policy Recommender output.
+A [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server for the **Zscaler Zero Trust Branch (ZTB)** API, read-only by default. It lets AI assistants such as Claude Code and Codex answer questions about a ZTB tenant: sites, gateways, networks (VLANs), HA and routing state, static routes and BGP peers, tunnels, telemetry, alarms, devices, segmentation policies, upgrade readiness and Policy Recommender output.
 
-> **Status:** read-only by default. Started without flags, no tool can change your ZTB configuration. Opt-in [write tools](#write-tools-opt-in) for triage (alarms, compromised devices, Policy Recommender decisions), groups, segmentation policies and configuration (NTP, site and network DNS, DHCP, WAN link monitoring) can be enabled per group or per tool, and impactful changes ask you to confirm.
+> **Status:** read-only by default. Started without flags, no tool can change your ZTB configuration. Opt-in [write tools](#write-tools-opt-in) for triage (alarms, compromised devices, Policy Recommender decisions), groups, segmentation policies, configuration (NTP, site and network DNS, DHCP, WAN link monitoring), routing (static routes, BGP peers, networks/VLANs) and diagnostics (ISP speed test), plus EXPERIMENTAL cluster upgrades and HA switchover, can be enabled per group or per tool, and impactful changes ask you to confirm.
 
 ## What you can ask
 
@@ -15,10 +15,13 @@ A [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server for the
 - "What groups is 10.0.0.1 in, and which policy rules apply to it?"
 - "How many devices per OS do we have, and are any flagged as compromised?"
 - "Summarize pending policy recommendations."
+- "Give me a health report for branch-1."
+- "Is cluster 7 ready to upgrade to the latest release?"
+- "Would traffic from 10.0.0.1 to 10.0.0.2 on tcp/443 be allowed at branch-1?" (a local prediction)
 
 ## Tools
 
-There are 35 read tools, all annotated `readOnlyHint`, plus opt-in [write tools](#write-tools-opt-in). List tools return a compact summary in a common format (`items`, `count`, `page`, `limit`, `has_more`, plus `warnings` when the data is incomplete), and get tools return the full record. Tools that combine several endpoints report each part's `availability` (`ok`, `empty`, `not_configured`, `unsupported` or `unavailable`), so one failing endpoint doesn't fail the whole answer.
+There are 47 read tools, all annotated `readOnlyHint`, plus opt-in [write tools](#write-tools-opt-in). List tools return a compact summary in a common format (`items`, `count`, `page`, `limit`, `has_more`, plus `warnings` when the data is incomplete), and get tools return the full record. Tools that combine several endpoints report each part's `availability` (`ok`, `empty`, `not_configured`, `unsupported` or `unavailable`), so one failing endpoint doesn't fail the whole answer.
 
 | Area | Tool | What it returns |
 |---|---|---|
@@ -28,13 +31,24 @@ There are 35 read tools, all annotated `readOnlyHint`, plus opt-in [write tools]
 | | `ztb_list_site_sublocations` | ZIA sub-locations synced for a site |
 | **Gateways** | `ztb_list_gateways` | Gateways with health color, operational and VRRP state, version, IPs, site and cluster |
 | | `ztb_get_gateway` | One gateway in full, by ID or name |
-| | `ztb_list_gateway_interfaces` | Interfaces with type, admin and operational state, IP, MAC, speed and byte counters |
+| | `ztb_list_gateway_interfaces` | Interfaces with ID, type, admin and operational state, IP, MAC, speed, byte counters and the last ISP speed test (`speed_test`) |
 | | `ztb_list_gateway_releases` | Available software releases, newest first |
 | | `ztb_get_cluster` | Cluster configuration, by cluster ID or by cluster and site name: DHCP, DNS, NTP, NAT, WAN monitoring, ZIA tunnel type |
 | | `ztb_list_appliances` | Hardware inventory: serial, model, assignment, sync status |
+| **Networks** | `ztb_list_networks` | A site's networks (VLANs, LAN/WAN/HA segments): VLAN ID, range and prefix length, gateway, zone, interface names, DHCP, enforcement state; filter by cluster |
+| | `ztb_get_network` | One network in full, with its interface names and gateway IDs |
 | **Routing & HA** | `ztb_get_routing_status` | BGP sessions and peers, site-to-site BGP, OSPF, site-to-site VPN hubs |
 | | `ztb_get_ha_status` | VRRP status and settings, and every member gateway's ID, master/backup role, health and last poll time, with `meta` (complete, retrieved_at, source_time) |
 | | `ztb_get_tunnel_status` | A site's DTLS tunnels to ZIA and IPsec tunnels per cluster, with the strongSwan status parsed into IKE/child SAs (state, timers, traffic) |
+| | `ztb_list_static_routes` | A site's static routes (route `id`, subnet, next hop, interface, metric, enabled, sharing); filter by cluster |
+| | `ztb_list_bgp_peers`, `ztb_get_bgp_peer` | A cluster's BGP peers with route filters (group names resolved), `authentication_configured` (never the password), `addressable`, and the cluster's session status |
+| **Upgrades** | `ztb_get_upgrade_options` | Each member's running and pending version, on-gateway images and capabilities, and the releases; eligibility and intermediate releases are always `unknown` |
+| | `ztb_check_upgrade_readiness` | Pass/fail/unknown checks for a target release (health, roles, freshness, pending upgrades, alarms, tunnels, BGP) and `overall` ready/blocked/unknown |
+| | `ztb_get_upgrade_status` | Inferred upgrade phase (`verified`, `in_progress`, `failed`, `unknown`): ZTB has no upgrade status API |
+| **Health & config** | `ztb_get_site_health_report` | One report per site: site, gateways, HA, tunnels, routing, alarms and updates, each `ok`/`degraded`/`down`/`unknown`/`not_configured` with evidence, plus an overall rollup |
+| | `ztb_get_configuration_snapshot` | A redacted snapshot of a cluster's configuration with a sha256 `content_hash` and per-section hashes, for change detection (not a backup) |
+| | `ztb_get_configuration_diff` | Compare the configuration now with an earlier snapshot (structured diff) or its hash; `changed` is null when a section couldn't be read |
+| | `ztb_predict_policy_decision` | A **local prediction** of which segmentation rule decides traffic between two IPs, or `indeterminate` with the reason: not ZTB's enforcement |
 | **Telemetry** | `ztb_get_gateway_metrics` | CPU, memory, disk, filesystem, interface traffic, WAN quality, ZIA tunnel latency/loss, service status, QoS and more, summarized as latest/min/avg/max for up to 12 h. Memory and filesystem come in GiB with `used_pct`; services as up/down counts plus any that went down |
 | **Alarms** | `ztb_list_alarms` | Alarms by site, severity and state, newest first |
 | | `ztb_summarize_alarms` | Alarm counts by severity, service, site and gateway, plus the most frequent alarms |
@@ -144,6 +158,7 @@ Write tools are **off by default** and invisible to the agent until you enable t
 ```sh
 uv run ztb-mcp --enable-write-tools triage
 uv run ztb-mcp --enable-write-tools triage,groups,policies
+uv run ztb-mcp --enable-write-tools routing,diagnostics
 uv run ztb-mcp --enable-write-tools ztb_acknowledge_alarms,ztb_snooze_policy_recommendations
 ```
 
@@ -171,8 +186,24 @@ uv run ztb-mcp --enable-write-tools ztb_acknowledge_alarms,ztb_snooze_policy_rec
 | | `ztb_update_dns_settings` | Set the DNS servers of a site or of one network (VLAN) | yes |
 | | `ztb_update_network_dhcp` | Change a network's DHCP service or DHCP profile | yes |
 | | `ztb_update_interface_monitoring` | Change a gateway interface's WAN monitoring probe and retries | yes |
+| `routing` | `ztb_create_static_route` | Add a site static route (strict CIDR, duplicate subnet + next hop refused, interface checked) | yes |
+| | `ztb_update_static_route` | Change a route's subnet, next hop, interface, metric, enabled, sharing or description (routes with per-gateway next hops refused) | yes |
+| | `ztb_delete_static_route` | Delete one static route | yes |
+| | `ztb_create_bgp_peer` | Add a BGP peer to a cluster, optionally with a route filter of user network groups; no password (set it in the admin UI) | yes |
+| | `ztb_update_bgp_peer` | Change a peer's neighbor, AS numbers, router IDs, timers, flags or route filter; the stored password and filter are kept, and the read-back checks the password survived | yes |
+| | `ztb_delete_bgp_peer` | Delete one BGP peer | yes |
+| | `ztb_create_network` | Create a LAN network (VLAN) on one LAN interface of every gateway of a cluster; VLAN and range validated by ZTB, enforcement on at once | yes |
+| | `ztb_update_network` | Change a LAN network's name (unique within the site), display name or maximum devices | yes |
+| | `ztb_delete_network` | Delete a LAN network (refused while a static route points into it; assigned devices are counted) | yes |
+| `upgrades` | `ztb_start_cluster_upgrade` | **EXPERIMENTAL**, never tested live: start ZTB's upgrade of a whole cluster to a release, only if every readiness check passes | yes |
+| `recovery` | `ztb_switchover_ha` | **EXPERIMENTAL**, never tested live: swap master and backup of a healthy 2-member HA cluster | yes |
+| `diagnostics` | `ztb_run_speed_test` | Run an ISP speed test on a WAN interface (saturates the link; ZTB allows 4 per day per interface) | yes |
 
 Group and policy tools only touch objects you own: user groups of type network, MAC or L4 port, and site user policies that aren't part of a policy module, a template, the Policy Recommender or a shadow policy. Everything else is refused with a blocker. Policy tools take an explicit `"any"` for a wildcard group (source and destination have no default; there it means ZTB's built-in `System-Allow-All-Group`, as in ZTB's own policies), refuse an exact duplicate of an existing rule, and add two labelled extras to the preview: a **prediction (local)** of rules the new one would shadow or be shadowed by (groups compared by ID, not by members), and ZTB's own **server validation** (`policychecker`) of the site as it is now. Cluster-level DNS isn't offered: ZTB changes it only through the full cluster update, which also carries HA switchover and upgrade settings. Two more things are deliberately missing: adding a rule to an existing policy (ZTB evaluates each extra rule in its own slot of the site's order, so it can land ahead of other policies; create another policy instead) and DHCP reservations (ZTB can add them but not remove them, and doesn't read them back).
+
+Routing tools: BGP peers created here get a deterministic `bgp_id`; peers with an empty `bgp_id` (created elsewhere) can't be changed or deleted through the API and are refused. BGP create and update are refused on a site with more than one cluster, because ZTB's BGP request names the site, not the cluster. A BGP password is never a tool parameter; an update sends the stored one back server-side, never shows it, and reports `authentication_preserved`. Networks: subnet, zone and VLAN changes aren't offered (ZTB's overlap check reports a network's own range as taken), and the zone of a new network must already be used by a LAN network of the site. The `upgrades` and `recovery` tools are **EXPERIMENTAL**: ZTB has no status, cancel or rollback API for them, so a started upgrade reports phase `accepted` and progress comes from `ztb_get_upgrade_status`, and a switchover is `verified` only if the roles have already swapped.
+
+Not offered: configuration history (ZTB's only source, the MSSP policy dashboard, answers HTTP 403 for API keys), per-gateway upgrades (they need HA sequencing a single request can't express), image download, staging or activation, version restore, cancelling an upgrade, fail-open, and network enforcement or isolation state changes.
 
 How they protect your tenant:
 - **Confirmation by you, not the model.** Impactful tools show a confirmation prompt (MCP *elicitation*) before anything is sent. The server builds it from a fresh read of the affected objects, plus the exact request and its plan ID. If you decline, nothing changes and the tool tells the agent not to retry. After you confirm, the server reads the objects again and sends nothing if they changed while you were reading.
@@ -186,8 +217,6 @@ How they protect your tenant:
 - **Audit log.** Each write call logs one JSON line to stderr, whatever `--log-level` is set to: time, operation ID, tenant reference, tool, method, path, target IDs, plan ID and phase. It never contains the request body.
 
 Every result keeps its `status` (`applied`, `dry_run` or `cancelled`) and adds a `phase` that says what happened: `preview`, `blocked`, `no_change`, `cancelled`, `accepted`, `verified` (a fresh read shows the change) or `partial`. It also carries `plan_id`, `operation_id`, `tenant_ref`, `targets`, and where available `warnings`, `diff`, `results`, `evidence` and `verify_with`. Values that change on their own, such as policy hit counts or live link telemetry, are returned as `observed` but kept out of the confirmation and the plan ID. ZTB applies configuration changes immediately (there is no staging or commit), so `mode` is `immediate`. After a change the tool reads the object back: `evidence.persisted` says whether ZTB stored the new values (for new objects, `evidence` also has the new ID), and `evidence.deployment` is always `not observable via the ZTB API`, because ZTB doesn't report when gateways have applied a change.
-
-Group names reserved for later write tools: `routing`, `upgrades`, `recovery` and `diagnostics`. A group becomes usable only when it has tools.
 
 With a client, add the flag to the server command, for example:
 ```sh
@@ -273,7 +302,7 @@ Notes:
 ## Security
 
 - **Read-only by default:** without `--enable-write-tools`, no tool can create, change or delete anything in ZTB. Write tools are opt-in, confirmed by you and logged; see [Write tools](#write-tools-opt-in).
-- **Redaction:** tokens, keys, passwords, PSKs, activation links and WireGuard keys are removed from every response before it reaches the model, including the tokens ZTB echoes back in its responses.
+- **Redaction:** tokens, keys, passwords (including BGP passwords, which ZTB returns in plaintext), PSKs, activation links, WireGuard keys and software image download URLs are removed from every response before it reaches the model, including the tokens ZTB echoes back in its responses.
 - **Excluded endpoints:** login, API-key, terminal-session and certificate-download endpoints are deliberately not exposed as tools.
 - **Input validation:** IDs are checked before they are placed in a request URL, so a crafted ID can't redirect a request to another endpoint.
 - **Secrets stay local:** the API key lives only in the git-ignored `.env` and is never logged.
@@ -284,7 +313,7 @@ Notes:
 uv run pytest                                   # unit tests and in-process MCP tests (mocked ZTB API)
 uv run pytest tests/test_tools_alarms.py -k summarize   # a subset
 uv run pytest -m live -s                        # every read tool once against your real tenant (needs .env)
-ZTB_LAB_SITE_ID=<uuid> uv run pytest -m live_write -s   # writes on a lab site: ztb-mcp-test-* objects + one NTP change, all undone
+ZTB_LAB_SITE_ID=<uuid> uv run pytest -m live_write -s   # writes on a lab site: ztb-mcp-test-* objects (group, policy, route, network, BGP peer) + one NTP change, all undone
 uv run python scripts/tool_protocol.py          # input/output protocol of every tool -> protocols/ (git-ignored)
 uv run ruff format . && uv run ruff check --fix .
 ```
@@ -297,10 +326,12 @@ src/ztb_mcp/
   config.py     settings from environment variables / .env
   client.py     ZTB API client: login, token refresh, retries, TLS, errors
   shaping.py    redaction, field trimming and the common list format
-  tools/        one module per area (connection, sites, gateways, routing, telemetry, alarms,
-                devices, policies, recommendations); _common.py has shared helpers
+  tools/        one module per area (connection, sites, gateways, networks, routing, upgrades,
+                health, telemetry, alarms, devices, policies, recommendations); _common.py has
+                shared helpers
   denylist.py   requests no write tool may ever send (mass, settings, machine-to-machine)
-  tools/write/  opt-in write tools (triage, groups, policies, configuration); _guard.py:
+  tools/write/  opt-in write tools (triage, groups, policies, configuration, routing, upgrades,
+                recovery, diagnostics); _guard.py:
                 gating, confirmation, plan IDs, blockers, dry run, read-back, audit;
                 _merge.py: read-modify-write updates; _support.py: shared validators
 tests/          respx-mocked tests per tool area and write group, plus test_live.py and
@@ -319,8 +350,8 @@ To add a tool:
 
 ## Roadmap
 
-- More write tool groups, using the same opt-in and confirmation model: routing and network config (VLANs, BGP peers, static routes), operational actions (HA switchover, upgrades, speed tests), and device inventory. Network read tools and a configuration snapshot/diff come with them.
-- Workflow tools that answer a whole question in one call, e.g. a site health report.
+- More write tools, using the same opt-in and confirmation model, once their contracts are verified live: OSPF, templates, policy-module site assignment, device attributes and tags. Gateway-level upgrades and a configuration history wait for ZTB API support.
+- Live verification of the EXPERIMENTAL upgrade and switchover tools.
 - MCP prompts and resources.
 - Authentication for the HTTP transport, and `uvx` packaging. (A local Docker image is done: see [Run with Docker](#run-with-docker).)
 

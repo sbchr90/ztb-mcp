@@ -21,10 +21,13 @@ _SENSITIVE_KEY = re.compile(
     r"wireguard.*key|credential",
     re.IGNORECASE,
 )
+# Exact keys that may carry presigned download links (gateway software images): a substring match
+# on "url" would also drop harmless fields such as a speed test's server_url.
+_SENSITIVE_EXACT = re.compile(r"^(url|image_url|download_url|signed_url|presigned_url)$", re.IGNORECASE)
 
 
 def is_sensitive(key: str) -> bool:
-    return bool(_SENSITIVE_KEY.search(key))
+    return bool(_SENSITIVE_KEY.search(key) or _SENSITIVE_EXACT.match(key))
 
 
 def redact(value: Any) -> Any:

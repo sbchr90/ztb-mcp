@@ -38,10 +38,9 @@ from .._common import (
     SiteId,
     api_get,
     api_get_section,
-    cluster_index,
-    fetch_all,
     seg,
 )
+from ..networks import cluster_int, is_lan, network_row
 from ._guard import (
     Check,
     DryRun,
@@ -75,8 +74,6 @@ TOOLS = (
 
 SITE_HINT = "Use ztb_list_sites to find valid site IDs"
 NETWORK_ID_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
-NETWORK_PAGE_SIZE = 200
-MAX_NETWORK_PAGES = 20
 DnsServers = Annotated[
     list[Annotated[str, Field(max_length=45)]],
     Field(min_length=1, max_length=4, description="DNS server IP addresses, in priority order (1-4)"),
@@ -398,6 +395,9 @@ class _NetworkPut(Patch):
     per_network_dns: Any = None
     dhcp_service: Any = None
     dhcp_profile_id: Any = None
+    name: Any = None
+    display_name: Any = None
+    max_devices: Any = None
 
 
 def _coerce(field_name: str, value: Any) -> tuple[Any, bool]:
@@ -440,42 +440,15 @@ async def _network(ctx: Context, network_id: str) -> dict[str, Any]:
 
 async def _network_row(ctx: Context, network: dict[str, Any]) -> tuple[dict[str, Any] | None, Check]:
     """The network's row in its site's network list (only the list has gateway_id). The list must be
-    read by `siteId`: by `cluster_id` its rows carry no gateway_id (lab-verified 2026-12-26)."""
-    wanted = str(network.get("id"))
-    index = await cluster_index(ctx)
-    site = index.sites.get(_cluster_int(network)) if _cluster_int(network) is not None else None
-    if site is None:
-        detail = f"the site of cluster {network.get('cluster_id')} could not be determined"
-        if not index.complete:
-            detail += f" (site index incomplete: {index.reason})"
-        return None, Check("network listed in its site", False, True, detail)
-
-    def found(rows: list[Any]) -> bool:
-        return any(isinstance(r, dict) and str(r.get("id")) == wanted for r in rows)
-
-    fetched = await fetch_all(
-        ctx,
-        "/api/v2/Network/",
-        {"siteId": site["site_id"]},
-        key="id",
-        size=NETWORK_PAGE_SIZE,
-        max_pages=MAX_NETWORK_PAGES,
-        until=found,
-    )
-    row = next((r for r in fetched.rows if isinstance(r, dict) and str(r.get("id")) == wanted), None)
+    read by `siteId`: by `cluster_id` it returns no rows (lab-verified 2026-12-26)."""
+    row, problem = await network_row(ctx, network)
     if row is not None:
         return row, Check("network listed in its site", True)
-    detail = "not in the site's network list" + ("" if fetched.complete else f" ({fetched.reason})")
-    return None, Check("network listed in its site", False, True, detail)
+    return None, Check("network listed in its site", False, True, problem)
 
 
 def _cluster_int(network: dict[str, Any]) -> int | None:
-    value = network.get("cluster_id")
-    if isinstance(value, int) and not isinstance(value, bool):
-        return value
-    if isinstance(value, str) and value.strip().isdigit():
-        return int(value.strip())
-    return None
+    return cluster_int(network)
 
 
 async def _dhcp_profiles(ctx: Context, cluster_id: int | None) -> tuple[set[Any], Check]:
@@ -500,6 +473,9 @@ async def _plan_network(
     *,
     warnings: tuple[str, ...] = (),
     dhcp_profile_id: int | None = None,
+    lan_only: bool = False,
+    extra_blockers: tuple[str, ...] = (),
+    verify_with: dict[str, Any] | None = None,
 ) -> Plan:
     network = await _network(ctx, network_id)
     cluster_id = _cluster_int(network)
@@ -508,7 +484,9 @@ async def _plan_network(
         checks.append(Check("cluster exists", False, True, "the network has no cluster_id"))
     row, row_check = await _network_row(ctx, network)
     checks.append(row_check)
-    blockers: list[str] = []
+    blockers: list[str] = list(extra_blockers)
+    if lan_only and not is_lan(network):
+        blockers.append("only LAN networks can be changed with this tool (this one is a WAN or HA network)")
     raw: dict[str, Any] = {}
     for key in NETWORK_PUT_FIELDS:
         if key in network:
@@ -570,6 +548,7 @@ async def _plan_network(
         show_body=False,
         safe_to_repeat=True,
         verify=verify,
+        verify_with=verify_with,
     )
 
 

@@ -7,6 +7,28 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-26
+
+### Added
+- Read tools `ztb_list_networks` and `ztb_get_network`: a site's networks (VLANs, LAN/WAN/HA segments) with VLAN ID, range, prefix length, zone, interface names and gateway IDs, filterable by cluster.
+- Read tools `ztb_list_static_routes`, `ztb_list_bgp_peers` and `ztb_get_bgp_peer`. BGP peers show route filters with group names and `authentication_configured`, never the password.
+- Read tools `ztb_get_upgrade_options`, `ztb_check_upgrade_readiness` and `ztb_get_upgrade_status`: per-member versions and images, pass/fail/unknown readiness checks for a target release, and an inferred upgrade phase. Version eligibility is always reported as `unknown`.
+- Read tool `ztb_get_site_health_report`: site, gateways, HA, tunnels, routing, alarms and updates in one report, each with a status and evidence, plus an overall rollup.
+- Read tools `ztb_get_configuration_snapshot` and `ztb_get_configuration_diff`: a redacted, hashed snapshot of a cluster's configuration and a structured diff against an earlier snapshot or hash.
+- Read tool `ztb_predict_policy_decision`: a local prediction of which segmentation rule decides traffic between two IPs, or `indeterminate` with the reason.
+- Write group `routing`: `ztb_create_static_route`, `ztb_update_static_route`, `ztb_delete_static_route`, `ztb_create_bgp_peer`, `ztb_update_bgp_peer`, `ztb_delete_bgp_peer`, `ztb_create_network`, `ztb_update_network` and `ztb_delete_network`. Duplicate routes and invalid subnets are refused, BGP updates keep the stored password and route filter and check the password survived, and networks are LAN only.
+- Write group `diagnostics`: `ztb_run_speed_test`, an ISP speed test on a WAN interface, refused while one is pending or after 4 in 24 hours.
+- Write group `upgrades` (EXPERIMENTAL, not yet tested live): `ztb_start_cluster_upgrade`, refused unless every readiness check passes.
+- Write group `recovery` (EXPERIMENTAL, not yet tested live): `ztb_switchover_ha`, for a healthy 2-member HA cluster.
+- Write results of create tools that can find the new object report its ID in `created_ids`.
+
+### Changed
+- `ztb_list_gateway_interfaces` adds each interface's `id` and, for interfaces with speed test data, `speed_test` (last result, tests in the last 24 hours, pending).
+
+### Security
+- The write denylist also blocks cluster restore and image download, per-gateway upgrades, image staging, fail-open, network enforcement and state transitions, OSPF deletion, config import/export and the deprecated `DELETE /api/v3/Bgp/{id}`.
+- Responses drop `url`, `image_url`, `download_url`, `signed_url` and `presigned_url` fields (software image links).
+
 ## [0.4.0] - 2026-12-26
 
 ### Added
@@ -93,7 +115,8 @@ First release.
 - `ztb-mcp --version`. The version is read from `pyproject.toml`.
 - MIT license.
 
-[Unreleased]: https://github.com/sbchr90/ztb-mcp/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/sbchr90/ztb-mcp/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/sbchr90/ztb-mcp/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/sbchr90/ztb-mcp/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/sbchr90/ztb-mcp/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/sbchr90/ztb-mcp/compare/v0.1.0...v0.2.0
