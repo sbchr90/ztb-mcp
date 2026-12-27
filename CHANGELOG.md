@@ -7,6 +7,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Write tools `ztb_create_ospf_config` and `ztb_update_ospf_config` in the `routing` group: add an OSPF configuration (area, networks, LAN interfaces, timers, cost, redistribution) to a cluster and change it. Networks must lie inside the cluster's LAN networks, WAN/HA networks and overlaps are refused, the cluster keeps one router ID, and updates keep the stored OSPF key and check it survived. No key can be set, and there is no delete tool.
+- `ztb_get_routing_status` shows `authentication_configured` for each OSPF configuration (the key itself is never returned).
+
 ## [0.7.0] - 2026-12-27
 
 ### Added

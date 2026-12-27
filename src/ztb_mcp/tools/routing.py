@@ -12,6 +12,11 @@ Live-verified list shapes:
   the peer and may be empty; `id` is the synthetic "<bgp_id>-<cluster_id>". `psk` is the BGP
   password in plaintext: it is never returned, only `authentication_configured` (true/false).
   A peer with an empty bgp_id can't be changed or deleted through the API (`addressable: false`).
+- `GET /api/v3/Ospf/config/{cluster_id}` -> `{cluster_id, result: [rows]}` (one row per OSPF
+  configuration, `id` a UUID), or `{statusCode: 204}` when the cluster has none. A row's
+  `authentication_password` is the OSPF key in plaintext: it is never returned, only
+  `authentication_configured`. `interface` is `{gateway_id: "ge1,ge2"}`, `network` a comma-separated
+  CIDR list.
 """
 
 from datetime import datetime
@@ -34,6 +39,7 @@ from ._common import (
     Section,
     SiteId,
     api_get,
+    api_get_optional,
     api_get_section,
     cluster_index,
     fetch_all,
@@ -304,6 +310,25 @@ async def shape_bgp_peers(ctx: Context, rows: list[dict[str, Any]]) -> tuple[lis
     return [shape_bgp_peer(r, names) for r in rows], groups.complete if groups else True
 
 
+def shape_ospf_config(row: dict[str, Any]) -> dict[str, Any]:
+    """An OSPF configuration row without its key: `authentication_configured` is computed before
+    redaction (the stored key is plaintext)."""
+    configured = bool(row.get("authentication_password"))
+    out = clean(row)
+    out["authentication_configured"] = configured
+    return out
+
+
+async def cluster_ospf_configs(ctx: Context, cluster_id: int) -> list[dict[str, Any]]:
+    """Every OSPF configuration row of a cluster, raw (the key included: never return these rows as
+    they are). [] when the cluster has none (statusCode 204)."""
+    body = await api_get_optional(ctx, f"/api/v3/Ospf/config/{seg(cluster_id)}")
+    rows = (body or {}).get("result") if isinstance(body, dict) else None
+    if not isinstance(rows, list):
+        return []
+    return [r for r in rows if isinstance(r, dict) and cluster_int(r) in (None, cluster_id)]
+
+
 def bgp_session(section: Section) -> dict[str, Any]:
     """The cluster's BGP session status (one per cluster, not per peer)."""
     if section.availability in ("unavailable", "unsupported"):
@@ -318,11 +343,20 @@ def bgp_session(section: Section) -> dict[str, Any]:
     }
 
 
+def _ospf_rows(body: Any) -> Any:
+    rows = (body or {}).get("result", body) if isinstance(body, dict) else body
+    if isinstance(rows, list):
+        return [shape_ospf_config(r) if isinstance(r, dict) else r for r in rows]
+    return clean(rows)
+
+
 def register(mcp: MCPServer) -> None:
     @mcp.tool(annotations=READ_ONLY)
     async def ztb_get_routing_status(ctx: Context, cluster_id: ClusterId) -> dict[str, Any]:
         """Get dynamic routing and site-to-site VPN state for a cluster: BGP session status and
-        peers, site-to-site BGP peers, OSPF configuration, and site-to-site VPN hub connections.
+        peers, site-to-site BGP peers, OSPF configuration (one row per configuration, with its `id`
+        for ztb_update_ospf_config and `authentication_configured`; the key is never returned), and
+        site-to-site VPN hub connections.
 
         Sections that aren't configured on the cluster are returned as configured=false.
         """
@@ -354,7 +388,7 @@ def register(mcp: MCPServer) -> None:
                 present=bgp_present,
             ),
             "site_to_site_bgp_peers": s2s_peers,
-            "ospf": _section(ospf, {"config": clean((ospf.body or {}).get("result", ospf.body))}),
+            "ospf": _section(ospf, {"config": _ospf_rows(ospf.body)}),
             "site_to_site_vpn": vpn_out,
             **section_report(
                 {

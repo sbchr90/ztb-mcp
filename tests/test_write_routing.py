@@ -45,6 +45,8 @@ async def test_routing_tools_are_registered(settings, transport):
         "ztb_create_network",
         "ztb_update_network",
         "ztb_delete_network",
+        "ztb_create_ospf_config",
+        "ztb_update_ospf_config",
     }
     for tool in tools.values():
         props = tool.input_schema["properties"]
