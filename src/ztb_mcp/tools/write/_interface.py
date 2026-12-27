@@ -11,13 +11,18 @@ Lab-verified 2026-12-27 (one gateway, LAN parent with VLAN subinterfaces `<paren
 - Stored and applied: `admin_state` (`up`/`down`; the gateway takes the link down within about a
   minute) and `if_mtu` (the gateway-reported `if_stats.if_mtu` follows within about 30 s).
 - Ignored with HTTP 200 (the stored value stays): `description`, an MTU outside 576-9000, and a
-  VLAN subinterface MTU above its parent's. The read-back turns that into phase `failed`.
+  VLAN subinterface MTU above its parent's. The plan sets `ok_may_be_ignored`, so a read-back that
+  still shows the old values makes the call fail (a ToolError with phase `failed`), not "applied";
+  the request is not resent.
 - Not offered: `interface_type` (the role), IP fields, speed/duplex/auto-negotiation (platform
   link modes) and the description (ignored). `DELETE` of an interface and the bulk
   `POST /Gateway/interfaces` are denylisted.
 Network rows (`/api/v2/Network/?siteId=`) name the interface per gateway (`interface` and
 `gateway_id`, comma-separated in the same order) plus the VLAN `tag`; a subinterface `ge1.40`
 carries the network listed as `ge1` with tag 40.
+Taking an interface down is blocked while anything uses it or a subinterface of it: a network, an
+IP address of its own, an OSPF configuration of the cluster naming it for this gateway, or a static
+route of the site naming it. A source that can't be read completely blocks as well (fail closed).
 No `from __future__ import annotations` (see _guard.py).
 """
 
@@ -29,6 +34,7 @@ from pydantic import Field
 
 from .._common import api_get, cluster_index, seg
 from ..networks import is_lan, site_networks
+from ..routing import cluster_ospf_configs, site_static_routes
 from ._guard import Check, Plan, scope_checks, tenant_of
 from ._merge import Patch, UpdateContract, merge_update
 from ._support import readback, result_of, split_list
@@ -111,7 +117,7 @@ def carried_networks(rows: list[Any], gateway_id: str, name: str) -> list[dict[s
             continue
         names, gateways = split_list(row.get("interface")), split_list(row.get("gateway_id"))
         if len(names) == len(gateways):
-            here = [n for n, g in zip(names, gateways, strict=True) if g == gateway_id]
+            here = [n for n, g in zip(names, gateways, strict=True) if g.casefold() == gateway_id.casefold()]
         else:
             here = names
         tag = str(row.get("tag") or "").strip()
@@ -137,16 +143,32 @@ async def _cluster_of(ctx: Context, gateway_id: str) -> int | None:
     return _int(value)
 
 
-async def _networks(ctx: Context, gateway_id: str, name: str) -> tuple[list[dict[str, Any]], list[Check]]:
-    cluster_id = await _cluster_of(ctx, gateway_id)
-    if cluster_id is None:
-        return [], [Check("gateway's cluster known", False, True, "the gateway record has no cluster_id")]
-    checks = list(await scope_checks(ctx, cluster_id=cluster_id))
-    site = (await cluster_index(ctx)).sites.get(cluster_id)
+class _Scope:
+    """Where the interface sits: its gateway's cluster and site, the networks it carries, and the
+    checks that say whether those could be read."""
+
+    def __init__(self) -> None:
+        self.cluster_id: int | None = None
+        self.site_id: str | None = None
+        self.networks: list[dict[str, Any]] = []
+        self.checks: list[Check] = []
+
+
+async def _scope(ctx: Context, gateway_id: str, name: str) -> _Scope:
+    out = _Scope()
+    out.cluster_id = await _cluster_of(ctx, gateway_id)
+    if out.cluster_id is None:
+        out.checks.append(
+            Check("gateway's cluster known", False, True, "the gateway record has no cluster_id")
+        )
+        return out
+    out.checks += list(await scope_checks(ctx, cluster_id=out.cluster_id))
+    site = (await cluster_index(ctx)).sites.get(out.cluster_id)
     if site is None:
-        return [], checks
-    fetched = await site_networks(ctx, site["site_id"])
-    checks.append(
+        return out
+    out.site_id = site["site_id"]
+    fetched = await site_networks(ctx, out.site_id)
+    out.checks.append(
         Check(
             "site network list complete",
             fetched.complete,
@@ -154,7 +176,73 @@ async def _networks(ctx: Context, gateway_id: str, name: str) -> tuple[list[dict
             None if fetched.complete else f"the network list is incomplete ({fetched.reason})",
         )
     )
-    return carried_networks(fetched.rows, gateway_id, name), checks
+    out.networks = carried_networks(fetched.rows, gateway_id, name)
+    return out
+
+
+def _interface_names(value: Any, gateway_id: str) -> set[str]:
+    """Interface names in a route or OSPF field: a comma-separated string or list, or a
+    `{gateway_id: "ge1,ge2"}` map (only this gateway's entry; gateway IDs compared case-insensitively)."""
+    if isinstance(value, dict):
+        return {
+            n for k, v in value.items() if str(k).casefold() == gateway_id.casefold() for n in split_list(v)
+        }
+    if isinstance(value, (str, list)):
+        return set(split_list(value))
+    return set()
+
+
+def route_users(rows: list[Any], names: set[str]) -> list[Any]:
+    """IDs of static routes whose interface (or a per-gateway next hop's interface) is in `names`.
+    Static routes apply to every gateway of the site, so any gateway's entry counts."""
+
+    def found(value: Any, key: str = "") -> bool:
+        if isinstance(value, dict):
+            return any(found(v, str(k)) for k, v in value.items())
+        if isinstance(value, list) and not (key and "interface" in key.casefold()):
+            return any(found(v, key) for v in value)
+        return "interface" in key.casefold() and bool(set(split_list(value)) & names)
+
+    return sorted((r.get("id") for r in rows if isinstance(r, dict) and found(r)), key=str)
+
+
+def ospf_users(rows: list[Any], gateway_id: str, names: set[str]) -> list[Any]:
+    """IDs of OSPF configurations that run on one of `names` on this gateway."""
+    return sorted(
+        (
+            r.get("id")
+            for r in rows
+            if isinstance(r, dict) and _interface_names(r.get("interface"), gateway_id) & names
+        ),
+        key=str,
+    )
+
+
+async def _users(ctx: Context, scope: _Scope, gateway_id: str, names: set[str]) -> dict[str, Any]:
+    """{static_routes, ospf_configs, checks}: what else would lose its interface. Read only when the
+    interface is to go down; an unreadable source is a failed required check (fail closed)."""
+    out: dict[str, Any] = {"static_routes": [], "ospf_configs": [], "checks": []}
+    if scope.site_id is None or scope.cluster_id is None:
+        out["checks"].append(
+            Check("routing users read", False, True, "the gateway's site is unknown, so routes can't be read")
+        )
+        return out
+    try:
+        fetched = await site_static_routes(ctx, scope.site_id)
+    except ToolError as exc:
+        out["checks"].append(Check("static routes read", False, True, str(exc)[:200]))
+    else:
+        detail = None if fetched.complete else f"the static route list is incomplete ({fetched.reason})"
+        out["checks"].append(Check("static routes read", fetched.complete, True, detail))
+        out["static_routes"] = route_users(fetched.rows, names)
+    try:
+        rows = await cluster_ospf_configs(ctx, scope.cluster_id)
+    except ToolError as exc:
+        out["checks"].append(Check("OSPF configurations read", False, True, str(exc)[:200]))
+    else:
+        out["checks"].append(Check("OSPF configurations read", True))
+        out["ospf_configs"] = ospf_users(rows, gateway_id, names)
+    return out
 
 
 def _blockers(
@@ -162,8 +250,10 @@ def _blockers(
     rows: list[dict[str, Any]],
     networks: list[dict[str, Any]],
     values: dict[str, Any],
+    users: dict[str, Any] | None = None,
 ) -> tuple[list[str], list[str]]:
-    """(blockers, warnings) for changing `iface` to `values`."""
+    """(blockers, warnings) for changing `iface` to `values`. `users`: static routes and OSPF
+    configurations that name the interface (read only when it is to go down)."""
     blockers: list[str] = []
     warnings: list[str] = []
     name = str(iface.get("name") or "")
@@ -201,12 +291,28 @@ def _blockers(
     carried = f"{len(networks)} network(s) it carries (see current.networks)"
 
     if values.get("admin_state") == "down" and current_state != "down":
+        users = users or {}
+        in_use = False
         if networks:
+            in_use = True
             blockers.append(
                 f"taking the interface down would cut off every device on the {carried}. Move or "
                 "delete those networks first"
             )
-        else:
+        if any(r.get("ip") for r in [iface, *children]):
+            in_use = True
+            blockers.append(
+                "the interface (or a subinterface) has an IP address of its own, so it may route traffic "
+                "or carry management; it can't be taken down with this tool"
+            )
+        for key, what in (("static_routes", "static route(s)"), ("ospf_configs", "OSPF configuration(s)")):
+            if users.get(key):
+                in_use = True
+                blockers.append(
+                    f"{len(users[key])} {what} use the interface (see current.used_by.{key}); "
+                    "change or remove them first"
+                )
+        if not in_use:
             warnings.append("the interface stops passing traffic until it is set up again")
         if children:
             warnings.append(
@@ -252,6 +358,7 @@ def _view(
         "parent": {"name": pname, "if_mtu": parent.get("if_mtu")} if parent else None,
         "subinterfaces": [{"name": c.get("name"), "if_mtu": c.get("if_mtu")} for c in children],
         "networks": [{k: v for k, v in n.items() if k != "lan"} for n in networks],
+        "ip_configured": bool(iface.get("ip")),
     }
 
 
@@ -272,8 +379,15 @@ async def plan_interface(ctx: Context, gateway_id: str, interface_id: str, chang
     iface = matches[0]
     raw = {k: v for k, v in iface.items() if k in INTERFACE_PUT_FIELDS}
     update = merge_update(raw, changes, INTERFACE_CONTRACT)
-    networks, checks = await _networks(ctx, gateway_id, str(iface.get("name") or ""))
-    blockers, warnings = _blockers(iface, rows, networks, values)
+    name = str(iface.get("name") or "")
+    scope = await _scope(ctx, gateway_id, name)
+    networks, checks = scope.networks, scope.checks
+    users = None
+    if values.get("admin_state") == "down" and iface.get("admin_state") != "down":
+        names = {name} | {str(r.get("name")) for r in rows if parent_name(str(r.get("name") or "")) == name}
+        users = await _users(ctx, scope, gateway_id, names)
+        checks = [*checks, *users.pop("checks")]
+    blockers, warnings = _blockers(iface, rows, networks, values, users)
     if len(matches) > 1:
         blockers.append(f"interface {interface_id} is listed {len(matches)} times")
     blockers += list(update.blockers)
@@ -281,6 +395,8 @@ async def plan_interface(ctx: Context, gateway_id: str, interface_id: str, chang
     if gateway_name:
         body["gateway_name"] = gateway_name
     current = _view(gateway_id, gateway_name, iface, rows, networks)
+    if users is not None:
+        current["used_by"] = users
 
     async def verify(ctx: Context, plan: Plan) -> Any:
         _, fresh = await gateway_interfaces(ctx, gateway_id)
@@ -326,6 +442,7 @@ async def plan_interface(ctx: Context, gateway_id: str, interface_id: str, chang
         show_body=False,
         safe_to_repeat=True,  # the whole stored record with the changed fields: a pure read-modify-write
         verify=verify,
+        ok_may_be_ignored=True,  # ZTB answers 200 for values it ignores (lab-verified)
         verify_with={"tool": "ztb_list_gateway_interfaces", "arguments": {"gateway_id": gateway_id}},
         recovery=(f"Run this tool again with the previous values ({previous}).",) if previous else (),
     )

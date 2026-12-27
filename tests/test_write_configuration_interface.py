@@ -107,11 +107,19 @@ def with_changes(id_, **changes):
     return out
 
 
-def routes(api, interfaces=INTERFACES, networks=NETWORKS, gateway=GATEWAY):
+STATIC_ROUTES = {"result": {"count": 0, "rows": []}}
+NO_OSPF = {"statusCode": 204}
+
+
+def routes(
+    api, interfaces=INTERFACES, networks=NETWORKS, gateway=GATEWAY, static=STATIC_ROUTES, ospf=NO_OSPF
+):
     out = {"interfaces": api.get("/api/v2/Gateway/interfaces").respond(json=interfaces)}
     api.get(f"/api/v3/Gateway/id/{GW_ID}").respond(json=gateway)
     api.get("/api/v2/Site/").respond(json=SITES)
     out["networks"] = api.get("/api/v2/Network/").respond(json=networks)
+    out["static"] = api.get("/api/v3/Staticroute/").respond(json=static)
+    out["ospf"] = api.get("/api/v3/Ospf/config/7").respond(json=ospf)
     return out
 
 
@@ -146,12 +154,22 @@ async def test_mtu_change_sends_the_whole_interface_and_reads_back(settings, api
 
 
 async def test_admin_down_without_networks_warns_and_asks(settings, api, transport):
-    routes(api)
+    r = routes(api)
     write = api.put(f"/api/v2/Gateway/interface/{GE3}").respond(json={"statusCode": 200})
+    r["interfaces"].mock(
+        side_effect=lambda req: httpx.Response(
+            200, json=with_changes(GE3, admin_state="down") if write.called else INTERFACES
+        )
+    )
+    dry = (
+        await run(settings, transport, {**args(GE3, admin_state="down"), "dry_run": True})
+    ).structured_content
+    assert dry["phase"] == "preview" and r["static"].called and r["ospf"].called  # read, nothing uses it
     ask = prompt()
     out = (await run(settings, transport, args(GE3, admin_state="down"), elicitation=ask)).structured_content
     assert sent(write)["interface"]["admin_state"] == "down"
     assert len(ask.messages) == 1 and any("stops passing traffic" in w for w in out["warnings"])
+    assert out["phase"] == "verified"
 
 
 @pytest.mark.parametrize(
@@ -232,14 +250,20 @@ async def test_unknown_interface_and_no_change(settings, api, transport):
     assert not others.called
 
 
-async def test_ignored_write_is_reported_as_not_persisted(settings, api, transport):
-    """ZTB answers 200 but keeps the stored value for values it doesn't accept (lab-verified). The
-    guard reports a 200 as accepted; the read-back evidence says it did not persist."""
+async def test_ignored_write_fails_and_is_not_resent(settings, api, transport, caplog):
+    """ZTB answers 200 but keeps the stored value for values it doesn't accept (lab-verified): the
+    plan sets ok_may_be_ignored, so the read-back makes the call fail instead of "applied"."""
+    import json
+    import logging
+
     routes(api)
     write = api.put(f"/api/v2/Gateway/interface/{GE3}").respond(json={"statusCode": 200})
-    out = (await run(settings, transport, args(GE3, if_mtu=9000), elicitation=prompt())).structured_content
-    assert write.call_count == 1 and out["phase"] == "accepted"
-    assert out["evidence"]["persisted"] is False and "kept the stored values" in out["evidence"]["detail"]
+    with caplog.at_level(logging.INFO, logger="ztb_mcp.audit"):
+        result = await run(settings, transport, args(GE3, if_mtu=9000), elicitation=prompt())
+    assert result.is_error and write.call_count == 1
+    assert "phase failed" in text(result) and "not applied" in text(result)
+    audit = [json.loads(r.getMessage()) for r in caplog.records if r.name == "ztb_mcp.audit"]
+    assert audit[-1]["phase"] == "failed" and audit[-1]["reason"] == "not_applied_after_ok"
 
 
 @pytest.mark.parametrize("mode", ["auto", "legacy"])
@@ -316,3 +340,103 @@ def test_carried_networks_follow_the_gateway_order_of_multi_gateway_rows():
     sub = {"id": "n2", "zone": "CORP", "interface": "ge1.40", "tag": "40", "gateway_id": GW_ID}
     assert carried_networks([sub], GW_ID, "ge1") and not carried_networks([sub], GW_ID, "ge10")
     assert parent_name("ge1.40") == "ge1" and parent_name("ge1") is None and parent_name("eth.x") is None
+
+
+# ---- what else uses an interface that is to go down -------------------------------------------------
+
+OTHER_GW = "abcdefab-0000-0000-0000-000000000000"
+
+
+async def down(settings, api, transport, interface_id=GE3, **kw):
+    r = routes(api, **kw)
+    others = other_writes(api)
+    ask = prompt()
+    out = (
+        await run(settings, transport, args(interface_id, admin_state="down"), elicitation=ask)
+    ).structured_content
+    assert not others.called
+    return out, ask, r
+
+
+async def test_down_is_blocked_while_the_interface_has_an_ip(settings, api, transport):
+    ifs = with_changes(GE3, ip="10.0.0.1", subnet="10.0.0.0/30", netmask=30, nexthop="10.0.0.2")
+    out, ask, _ = await down(settings, api, transport, interfaces=ifs)
+    assert out["phase"] == "blocked" and any("IP address of its own" in b for b in out["blockers"])
+    assert out["current"]["ip_configured"] is True and not ask.messages
+
+
+async def test_down_is_blocked_while_a_subinterface_has_an_ip(settings, api, transport):
+    ifs = with_changes(GE1_10, ip="10.0.10.1")
+    out, _, _ = await down(
+        settings, api, transport, interface_id=GE1, interfaces=ifs, networks={"result": {}}
+    )
+    assert any("IP address of its own" in b for b in out["blockers"])
+
+
+@pytest.mark.parametrize(
+    "route",
+    [
+        {"id": "r-1", "subnet": "198.51.100.0/24", "nexthop": "10.0.0.2", "interface": "ge3"},
+        {"id": "r-1", "interface": "", "nexthop_per_gateway": [{"gateway_id": OTHER_GW, "interface": "ge3"}]},
+    ],
+)
+async def test_down_is_blocked_while_a_static_route_uses_the_interface(settings, api, transport, route):
+    out, ask, r = await down(settings, api, transport, static={"result": {"count": 1, "rows": [route]}})
+    assert out["phase"] == "blocked" and any("1 static route(s)" in b for b in out["blockers"])
+    assert out["current"]["used_by"]["static_routes"] == ["r-1"] and not ask.messages
+    assert query(r["static"])["siteId"] == SITE_ID
+
+
+async def test_down_is_blocked_while_ospf_runs_on_the_interface_of_this_gateway(settings, api, transport):
+    ospf = {
+        "cluster_id": 7,
+        "result": [
+            {
+                "id": "o-1",
+                "cluster_id": 7,
+                "interface": {GW_ID.upper(): "ge1,ge3"},
+                "authentication_password": "k",
+            },
+            {"id": "o-2", "cluster_id": 7, "interface": {OTHER_GW: "ge3"}},
+        ],
+    }
+    out, _, _ = await down(settings, api, transport, ospf=ospf)
+    assert out["phase"] == "blocked" and any("1 OSPF configuration(s)" in b for b in out["blockers"])
+    assert out["current"]["used_by"]["ospf_configs"] == ["o-1"]
+
+
+async def test_down_of_a_parent_counts_routes_on_its_subinterfaces(settings, api, transport):
+    static = {"result": {"count": 1, "rows": [{"id": "r-1", "interface": "ge1.10"}]}}
+    out, _, _ = await down(settings, api, transport, interface_id=GE1, networks={"result": {}}, static=static)
+    assert out["current"]["used_by"]["static_routes"] == ["r-1"]
+
+
+@pytest.mark.parametrize("source", ["static", "ospf"])
+async def test_down_fails_closed_when_a_source_cannot_be_read(settings, api, transport, source):
+    r = routes(api)
+    r[source].respond(500, json={"message": "boom"})
+    others = other_writes(api)
+    ask = prompt()
+    out = (await run(settings, transport, args(GE3, admin_state="down"), elicitation=ask)).structured_content
+    assert out["phase"] == "blocked" and any("read" in b for b in out["blockers"]), out
+    assert not others.called and not ask.messages
+
+
+async def test_down_fails_closed_on_an_incomplete_route_list(settings, api, transport):
+    static = {"result": {"count": 5, "rows": [{"id": "r-1", "interface": "ge9"}]}}
+    out, _, _ = await down(settings, api, transport, static=static)
+    assert out["phase"] == "blocked" and any("static routes read" in b for b in out["blockers"])
+
+
+async def test_mtu_changes_do_not_read_routes(settings, api, transport):
+    r = routes(api)
+    out = (await run(settings, transport, {**args(GE3, if_mtu=1400), "dry_run": True})).structured_content
+    assert out["phase"] == "preview" and not r["static"].called and not r["ospf"].called
+
+
+async def test_carried_networks_compare_gateway_ids_case_insensitively(settings, api, transport):
+    from ztb_mcp.tools.write._interface import carried_networks
+
+    row = {"id": "n", "zone": "CORP", "interface": "ge3,ge3", "tag": "30"}
+    gw = "abcdefab-2222-2222-2222-222222222222"
+    assert carried_networks([{**row, "gateway_id": f"{gw.upper()},{OTHER_GW}"}], gw, "ge3")

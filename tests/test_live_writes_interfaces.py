@@ -89,10 +89,10 @@ async def _interface(call, gateway_id: str) -> None:
     try:
         preview = await call(TOOL, {**base, "changes": {"if_mtu": lowered}, "dry_run": True})
         assert preview["phase"] == "preview", preview
+        changed = True  # from here on, restore: the write may have landed even if the call raises
         applied = await call(
             TOOL, {**base, "changes": {"if_mtu": lowered}, "expected_plan_id": preview["plan_id"]}
         )
-        changed = True
         assert applied["phase"] == "verified", applied
         now = await call("ztb_list_gateway_interfaces", {"gateway_id": gateway_id})
         assert next(i for i in now["interfaces"] if i["id"] == target["id"])["if_mtu"] == lowered
