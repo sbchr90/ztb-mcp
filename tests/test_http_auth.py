@@ -226,7 +226,7 @@ def test_settings_reads_the_token_from_the_environment(monkeypatch, token):
 
 
 def _run_main(monkeypatch, settings, argv):
-    monkeypatch.setattr(server, "Settings", lambda: settings)
+    monkeypatch.setattr(server, "load_settings", lambda *_a, **_k: settings)
     monkeypatch.setattr("sys.argv", ["ztb-mcp", *argv])
 
     def no_run(*args, **kwargs):
@@ -264,7 +264,7 @@ def test_http_run_uses_the_checked_options(monkeypatch, settings, token):
     def fake_run(self, transport="stdio", **kwargs):
         seen.update(transport=transport, **kwargs)
 
-    monkeypatch.setattr(server, "Settings", lambda: good)
+    monkeypatch.setattr(server, "load_settings", lambda *_a, **_k: good)
     monkeypatch.setattr("sys.argv", ["ztb-mcp", "--transport", "streamable-http", "--port", str(PORT)])
     monkeypatch.setattr(server.MCPServer, "run", fake_run)
     server.main()
@@ -281,7 +281,7 @@ def test_stdio_needs_no_token(monkeypatch, settings):
     def fake_run(self, transport="stdio", **kwargs):
         seen.update(transport=transport, **kwargs)
 
-    monkeypatch.setattr(server, "Settings", lambda: settings)
+    monkeypatch.setattr(server, "load_settings", lambda *_a, **_k: settings)
     monkeypatch.setattr("sys.argv", ["ztb-mcp"])
     monkeypatch.setattr(server.MCPServer, "run", fake_run)
     server.main()
