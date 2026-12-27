@@ -39,6 +39,8 @@ ID_SOURCES: dict[str, tuple[tuple[str, ...], str]] = {
     "rule_id": (("ztb_list_group_policy_rules",), ""),
     "group_id": (("ztb_list_groups", "ztb_find_groups_for_ip"), ""),
     "device_id": (("ztb_list_devices",), ""),
+    "device_ids": (("ztb_list_devices",), "`device_id` values"),
+    "ospf_id": (("ztb_get_routing_status",), "the `id` of a row in the cluster's OSPF section"),
     "device_ip": (("ztb_list_devices",), ""),
     "alarm_ids": (("ztb_list_alarms",), "`alarm_id` values"),
     "ids": (("ztb_list_compromised_devices",), "compromised-device IDs"),
