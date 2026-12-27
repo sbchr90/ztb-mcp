@@ -42,8 +42,11 @@ def pair(**overrides):
     return [a, b]
 
 
-def mock_cluster(api, members, *, bgp=None, alarms=(), tunnels=None, releases=RELEASES, details=None):
-    """Routes for one cluster (7) at SITE_ID with these members. `details` overrides v3 records."""
+def mock_cluster(
+    api, members, *, bgp=None, alarms=(), tunnels=None, releases=RELEASES, details=None, peers=(True,)
+):
+    """Routes for one cluster (7) at SITE_ID with these members. `details` overrides v3 records;
+    `peers` gives each BGP peer's `enabled` flag."""
     api.get("/api/v2/Site/").respond(json=SITES)
     api.get("/api/v2/Gateway/").respond(json={"result": {"count": len(members), "rows": members}})
     for m in members:
@@ -70,6 +73,11 @@ def mock_cluster(api, members, *, bgp=None, alarms=(), tunnels=None, releases=RE
         api.get("/api/v3/Bgp/bgpstatus/7").respond(400, json={"message": "No bgp config found"})
     else:
         api.get("/api/v3/Bgp/bgpstatus/7").respond(json={"cluster_id": "7", "status": bgp})
+    rows = [
+        {"id": f"peer-{i}-7", "bgp_id": f"peer-{i}", "cluster_id": 7, "enabled": on, "psk": "SECRET-PSK"}
+        for i, on in enumerate(peers)
+    ]
+    api.get("/api/v3/Bgp/").respond(json={"result": {"count": len(rows), "rows": rows}})
     api.get("/api/v2/cluster/ipsec-status").respond(
         json={"cluster_id": 7, "tun_status": [{"child_sa_status": s} for s in (tunnels or [])]}
     )
@@ -276,3 +284,29 @@ def test_target_image_states():
     assert target_image(images((t, "staged", "")), t) == "unknown"
     row = {"version": t, "state": "", "status": "", "download_status": {"state": "downloading"}}
     assert target_image({"sw_image_status": {"images": [row]}}, t) == "downloading"
+
+
+async def test_a_down_bgp_session_passes_when_every_peer_is_disabled(api, call):
+    args = {"cluster_id": 7, "target_version": "8.1.2+b5"}
+    mock_cluster(api, pair(), bgp="Idle", peers=(False, False))
+    result = await call("ztb_check_upgrade_readiness", args)
+    check = next(c for c in result.structured_content["checks"] if c["name"] == "bgp_established")
+    assert check["status"] == "pass" and "all 2 BGP peer(s)" in check["evidence"]
+    assert "SECRET-PSK" not in result.content[0].text
+
+    mock_cluster(api, pair(), bgp="Idle", peers=(False, True))
+    assert (
+        statuses((await call("ztb_check_upgrade_readiness", args)).structured_content)["bgp_established"]
+        == "fail"
+    )
+
+    mock_cluster(api, pair(), bgp="Idle", peers=())
+    assert (
+        statuses((await call("ztb_check_upgrade_readiness", args)).structured_content)["bgp_established"]
+        == "fail"
+    )
+
+    mock_cluster(api, pair(), bgp="Idle", peers=(False,))
+    api.get("/api/v3/Bgp/").respond(500, json={"message": "boom"})
+    unread = (await call("ztb_check_upgrade_readiness", args)).structured_content
+    assert statuses(unread)["bgp_established"] == "fail"  # peers unreadable: stays failed

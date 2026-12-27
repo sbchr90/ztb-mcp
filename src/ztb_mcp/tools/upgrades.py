@@ -17,6 +17,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
 
 from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
 
 from ..shaping import clean, compact, redact
@@ -31,7 +32,7 @@ from ._common import (
     section_report,
     seg,
 )
-from .routing import TUNNEL_DOWN, TUNNEL_UP, _cluster_gateways, bgp_session, classify
+from .routing import TUNNEL_DOWN, TUNNEL_UP, _cluster_gateways, bgp_session, classify, cluster_bgp_peers
 
 VERSION_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9.+_-]{0,63}$"
 FRESH_POLL = timedelta(minutes=10)
@@ -333,7 +334,20 @@ def _tunnel_check(states: dict[str, Any]) -> dict[str, Any]:
     return _check("tunnels_up", "pass", f"{states['up']} tunnel(s) up")
 
 
-def _bgp_check(section: Section) -> dict[str, Any]:
+async def _every_peer_disabled(ctx: Context, cluster_id: int) -> int:
+    """How many BGP peers the cluster has if every one is disabled (`enabled` is False), else 0.
+
+    0 too when the peers can't be read in full: the check then stays failed."""
+    try:
+        rows, fetched = await cluster_bgp_peers(ctx, cluster_id)
+    except ToolError:
+        return 0
+    if fetched.complete and rows and all(r.get("enabled") is False for r in rows):
+        return len(rows)
+    return 0
+
+
+async def _bgp_check(ctx: Context, cluster_id: int, section: Section) -> dict[str, Any]:
     session = bgp_session(section)
     if "availability" in session:
         return _check("bgp_established", "unknown", "BGP status could not be read")
@@ -343,6 +357,13 @@ def _bgp_check(section: Section) -> dict[str, Any]:
     if state == "up":
         return _check("bgp_established", "pass", "BGP session established")
     if state == "down":
+        disabled = await _every_peer_disabled(ctx, cluster_id)
+        if disabled:
+            return _check(
+                "bgp_established",
+                "pass",
+                f"BGP session is not established, but all {disabled} BGP peer(s) of the cluster are disabled",
+            )
         return _check("bgp_established", "fail", "BGP session is not established")
     return _check("bgp_established", "unknown", "BGP status is not a known value")
 
@@ -404,7 +425,7 @@ async def readiness(ctx: Context, cluster_id: int, target_version: str) -> dict[
     checks.append(_alarm_check(alarms))
     gateway_ids = {m.get("gateway_id") for m in members}
     checks.append(_tunnel_check(tunnel_states(dtls, ipsec, gateway_ids)))
-    checks.append(_bgp_check(bgp))
+    checks.append(await _bgp_check(ctx, cluster_id, bgp))
     already = bool(members) and all(m.get("running_version") == target_version for m in members)
     images = [target_image(m, target_version) for m in members]
     out: dict[str, Any] = {
@@ -509,7 +530,8 @@ def register(mcp: MCPServer) -> None:
         """Check whether a cluster looks ready to upgrade to a release: target listed, every member
         green, operational and polled within 10 minutes, HA roles as expected (one master and one
         backup, or standalone), no upgrade pending, not already at the target, no active critical or
-        error alarms at the site, tunnels up and BGP established where configured. Each check is
+        error alarms at the site, tunnels up and BGP established where configured (a session that is
+        down passes when every BGP peer of the cluster is disabled). Each check is
         pass, fail or unknown; overall is ready, blocked or unknown. Also says whether the target
         release's image is already on each gateway (members[].target_image: active, installed,
         downloading, failed, absent or unknown; target_image_present: all, some, none or unknown).

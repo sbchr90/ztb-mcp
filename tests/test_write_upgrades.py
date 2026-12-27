@@ -75,3 +75,11 @@ async def test_lost_response_is_not_resent(settings, api, transport):
     result = await run(settings, transport, ARGS, elicitation=prompt())
     assert result.is_error and write.call_count == 1
     assert "ztb_get_upgrade_status" in result.content[0].text
+
+
+async def test_disabled_bgp_peers_do_not_block(settings, api, transport):
+    mock_cluster(api, pair(), bgp="Idle", peers=(False,))
+    others = other_writes(api)
+    out = (await run(settings, transport, {**ARGS, "dry_run": True})).structured_content
+    assert out["phase"] == "preview", out.get("blockers")
+    assert not others.called

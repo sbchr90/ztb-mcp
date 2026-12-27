@@ -17,6 +17,9 @@ All notable changes to this project are documented here. The format follows
 - ZTB can answer OK to the OSPF, interface and device writes while storing nothing. These tools read the change back and fail with an error when it wasn't applied, instead of reporting success.
 - `ztb_check_upgrade_readiness` and `ztb_get_upgrade_status` show whether the target release's image is already on each gateway (`members[].target_image`: `active`, `installed`, `downloading`, `failed`, `absent` or `unknown`; readiness also gives `target_image_present`), and the upgrade confirmation shows it per member.
 
+### Changed
+- `ztb_check_upgrade_readiness` (and so `ztb_start_cluster_upgrade`) no longer fails `bgp_established` for a cluster whose BGP session is down because every one of its BGP peers is disabled. If the peers can't be read in full, the check still fails.
+
 ### Fixed
 - `ztb_get_upgrade_status` reported `in_progress` while a gateway's image download kept failing. A gateway in `operational_state` `download-failed` now makes the phase `failed`. ZTB retries such a download, so the phase can alternate with `in_progress`, and there is no API to cancel the upgrade.
 
