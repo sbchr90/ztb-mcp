@@ -476,6 +476,12 @@ FORBIDDEN_IN_WRITE_TOOLS = (
     '/api/v3/device"',
     "/api/v2/devices/{",
     '/api/v2/device-attributes"',
+    "device-attributes/device_ip",
+    "quarantine-mac",
+    "device-protection",
+    "nsg/channels",
+    "compromised-device/insert",
+    "scanned-devices",
 )
 
 

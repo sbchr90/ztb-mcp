@@ -229,7 +229,9 @@ class Plan:
     # read-back after a 2xx is then an error, not "accepted". Only for read-backs of stored values
     # that change at once, never for asynchronous effects (a switchover, an upgrade).
     ok_may_be_ignored: bool = False
-    verify: Callable[[Context, "Plan"], Awaitable[Verification]] | None = None  # read-back
+    # Read-back: `verify(ctx, plan)`. A verify that declares a `response` keyword also gets the
+    # write's response body (None when it was lost), e.g. to report per-row errors of a 200.
+    verify: Callable[..., Awaitable[Verification]] | None = None
     verify_with: dict[str, Any] | None = None  # {tool, arguments}: a read tool that re-checks later
     steps: tuple[Step, ...] = ()  # multi-step plans: sent in order instead of method/path/body
     no_change: bool = False  # the request is already satisfied
@@ -697,10 +699,12 @@ def _result(plan: Plan, status: str, phase: str, operation_id: str, **extra: Any
     return out  # type: ignore[return-value]
 
 
-async def _read_back(ctx: Context, plan: Plan) -> Verification | None:
+async def _read_back(ctx: Context, plan: Plan, response: Any = None) -> Verification | None:
     if plan.verify is None:
         return None
     try:
+        if "response" in inspect.signature(plan.verify).parameters:
+            return await plan.verify(ctx, plan, response=response)
         return await plan.verify(ctx, plan)
     except Exception as exc:  # noqa: BLE001 - a failed read-back is "unknown", never a resend
         return Verification("unknown", {"read_back_error": str(exc)[:200]})
@@ -824,7 +828,7 @@ async def _send_one(ctx: Context, plan: Plan, operation_id: str) -> WriteResult:
             f"{exc}. The change may or may not have been applied (phase unknown, operation {operation_id}). "
             f"It was not resent: {_verify_hint(plan)} before retrying."
         ) from exc
-    verification = await _read_back(ctx, plan)
+    verification = await _read_back(ctx, plan, response)
     phase = "accepted"
     if verification is not None and verification.phase in ("verified", "partial"):
         phase = verification.phase

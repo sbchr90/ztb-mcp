@@ -135,10 +135,13 @@ async def test_tag_devices_sends_user_tags_only_and_names_affected_groups(settin
     assert sent(put) == {"result": [{"device_id": DEV_A, "Tags": "floor-2,kiosk"}]}
     assert put.call_count == 1 and not others.called and refs.called
     assert out["targets"] == [DEV_A, DEV_B]
-    assert out["diff"] == [{"field": f"tags ({DEV_A})", "before": ["floor-2"], "after": ["floor-2", "kiosk"]}]
+    assert out["diff"] == [{"field": f"tags added ({DEV_A})", "before": None, "after": ["kiosk"]}]
     assert out["dependencies"][0]["group_id"] == 90
+    assert out["dependencies"][0]["matches"] == [{"attribute": "Tags", "value": "kiosk"}]
     assert out["dependencies"][0]["policies"][0]["name"] == "kiosk-to-web"
-    assert any("kiosk-devices" in w and "kiosk-to-web" in w for w in out["warnings"])
+    # API text (group and policy names) is never in warning prose, only in dependencies.
+    assert not any("kiosk" in w for w in out["warnings"])
+    assert any("1 device group(s)" in w and "1 policy(ies)" in w for w in out["warnings"])
     assert len(ask.messages) == 1
     message = ask.messages[0]
     assert "PUT /api/v2/devices/tags" in message and "kiosk-to-web" in message
@@ -158,7 +161,7 @@ async def test_untag_devices_keeps_other_tags(settings, api, transport):
     out = result.structured_content
     assert out["phase"] == "verified", text(result)
     assert sent(put) == {"result": [{"device_id": DEV_A, "Tags": "lab"}]}
-    assert any("not used by any policy" in w for w in out["warnings"])
+    assert any("no policy uses these groups" in w for w in out["warnings"])
     assert len(ask.messages) == 1
 
 
@@ -215,7 +218,8 @@ async def test_unclear_colon_tag_blocks_the_device(settings, api, transport):
     others = other_writes(api)
     result = await run(settings, transport, "ztb_tag_devices", {"device_ids": [DEV_A], "tags": ["kiosk"]})
     out = result.structured_content
-    assert out["phase"] == "blocked" and any("site:branch-1" in b for b in out["blockers"])
+    assert out["phase"] == "blocked" and any("looks derived" in b for b in out["blockers"])
+    assert not any("site:branch-1" in b for b in out["blockers"])  # API text stays out of prose
     assert not others.called
 
 
@@ -353,7 +357,8 @@ async def test_unknown_category_value_warns(settings, api, transport):
         {"device_id": DEV_A, "changes": {"category": "computers "}, "dry_run": True},
     )
     out = result.structured_content
-    assert any("did you mean 'Computers'" in w for w in out["warnings"])
+    assert any("differing only in case" in w and "Computers" not in w for w in out["warnings"])
+    assert out["current"]["similar_values"] == {"category": ["Computers"]}
 
 
 async def test_same_value_is_no_change(settings, api, transport):
@@ -427,3 +432,240 @@ async def test_declined_update_sends_nothing(settings, api, transport):
         elicitation=prompt(confirm=False),
     )
     assert result.structured_content["status"] == "cancelled" and not others.called
+
+
+# ---- review fixes ---------------------------------------------------------------------------------
+
+
+async def test_all_rows_in_error_fail_the_call(settings, api, transport):
+    put = api.put("/api/v2/devices/tags").respond(
+        json={"result": [{"device_id": DEV_A, "is_error": True, "message": "update failed"}]}
+    )
+    api.get(f"{DETAILS}{DEV_A}").respond(json=device(DEV_A, AUTO + ["floor-2"]))  # never changes
+    groups_route(api, groups=())
+    result = await run(
+        settings,
+        transport,
+        "ztb_tag_devices",
+        {"device_ids": [DEV_A], "tags": ["kiosk"]},
+        elicitation=prompt(),
+    )
+    assert result.is_error and "not applied" in text(result)
+    assert "update failed" not in text(result)  # ZTB's text is not put into prose
+    assert put.call_count == 1
+
+
+async def test_some_rows_in_error_are_partial_with_results(settings, api, transport):
+    put = api.put("/api/v2/devices/tags").respond(
+        json={
+            "result": [
+                {"device_id": DEV_A, "is_error": False, "message": ""},
+                {"device_id": DEV_B, "is_error": True, "message": "update failed"},
+            ]
+        }
+    )
+    stateful_device(api, DEV_A, device(DEV_A, AUTO), device(DEV_A, AUTO + ["kiosk"]), put)
+    api.get(f"{DETAILS}{DEV_B}").respond(json=device(DEV_B, AUTO))
+    groups_route(api, groups=())
+    result = await run(
+        settings,
+        transport,
+        "ztb_tag_devices",
+        {"device_ids": [DEV_A, DEV_B], "tags": ["kiosk"]},
+        elicitation=prompt(),
+    )
+    out = result.structured_content
+    assert out["status"] == "applied" and out["phase"] == "partial", text(result)
+    assert out["results"] == [
+        {"device_id": DEV_A, "phase": "verified", "user_tags": ["kiosk"]},
+        {
+            "device_id": DEV_B,
+            "phase": "failed",
+            "user_tags": [],
+            "ztb_error": True,
+            "ztb_message": "update failed",
+        },
+    ]
+    assert out["evidence"]["ztb_errors"] == 1 and "update failed" not in out["message"]
+
+
+async def test_ignored_attribute_post_fails_the_call(settings, api, transport):
+    api.post(f"{DETAILS}{DEV_A}").respond(json={"result": {"device": {}}})
+    api.get(f"{DETAILS}{DEV_A}").respond(json=device(DEV_A, AUTO))  # never changes
+    groups_route(api, groups=())
+    result = await run(
+        settings,
+        transport,
+        "ztb_update_device_attributes",
+        {"device_id": DEV_A, "changes": {"model": "Laptop"}},
+        elicitation=prompt(),
+    )
+    assert result.is_error and "not applied" in text(result)
+
+
+@pytest.mark.parametrize(
+    ("stored", "reason"),
+    [
+        (["floor-2,lab"], "comma"),
+        (["Kiosk"], "trimmed and lowercase"),
+        ([" kiosk"], "trimmed and lowercase"),
+        (["kiosk\u200b"], "hidden"),
+    ],
+)
+async def test_stored_tags_that_cant_be_sent_back_block(settings, api, transport, stored, reason):
+    api.get(f"{DETAILS}{DEV_A}").respond(json=device(DEV_A, AUTO + stored))
+    groups_route(api, groups=())
+    others = other_writes(api)
+    for name in ("ztb_tag_devices", "ztb_untag_devices"):
+        result = await run(settings, transport, name, {"device_ids": [DEV_A], "tags": ["kiosk"]})
+        out = result.structured_content
+        assert out["phase"] == "blocked" and any(reason in b for b in out["blockers"]), (name, out)
+    assert not others.called
+
+
+@pytest.mark.parametrize("stored", ["floor-2,lab", {"a": 1}, ["ok", 3]])
+async def test_tags_that_arent_a_list_block(settings, api, transport, stored):
+    api.get(f"{DETAILS}{DEV_A}").respond(json=device(DEV_A, stored))
+    groups_route(api, groups=())
+    others = other_writes(api)
+    result = await run(settings, transport, "ztb_tag_devices", {"device_ids": [DEV_A], "tags": ["kiosk"]})
+    out = result.structured_content
+    assert out["phase"] == "blocked" and any("not a list" in b for b in out["blockers"])
+    assert not others.called
+
+
+async def test_null_tags_are_no_tags(settings, api, transport):
+    api.get(f"{DETAILS}{DEV_A}").respond(json=device(DEV_A, None))
+    groups_route(api, groups=())
+    result = await run(
+        settings, transport, "ztb_tag_devices", {"device_ids": [DEV_A], "tags": ["kiosk"], "dry_run": True}
+    )
+    assert result.structured_content["phase"] == "preview"
+
+
+PARENT = {
+    "group_id": 120,
+    "name": "all-kiosks",
+    "type": "device",
+    "owner": "user",
+    "parent_groups": "site-scope",
+}
+GRANDPARENT = {"group_id": 130, "name": "site-scope", "type": "network", "owner": "user", "parent_groups": ""}
+
+
+async def test_nested_device_groups_and_their_policies_are_dependencies(settings, api, transport):
+    nested = {**TAG_GROUP, "parent_groups": "all-kiosks"}
+    groups_route(api, groups=(GRANDPARENT, nested, PARENT, NET_GROUP))
+    api.get(f"{DETAILS}{DEV_A}").respond(json=device(DEV_A, AUTO))
+    api.get("/api/v2/groups/90/policies").respond(json={"result": []})
+    api.get("/api/v2/groups/120/policies").respond(json={"result": []})
+    api.get("/api/v2/groups/130/policies").respond(json=REFS)
+    ask = prompt(confirm=False)
+    result = await run(
+        settings, transport, "ztb_tag_devices", {"device_ids": [DEV_A], "tags": ["kiosk"]}, elicitation=ask
+    )
+    out = result.structured_content
+    deps = out["dependencies"]
+    assert [d["group_id"] for d in deps] == [90, 120, 130]
+    assert deps[0]["nested_in"] == [120] and deps[1]["nested_in"] == [130] and "matches" not in deps[1]
+    assert deps[2]["policies"][0]["name"] == "kiosk-to-web"
+    assert any("nested in" in w and "1 policy(ies)" in w for w in out["warnings"])
+    assert "all-kiosks" in ask.messages[0] and "kiosk-to-web" in ask.messages[0]
+
+
+@pytest.mark.parametrize("parents", ["missing-parent", "dup"])
+async def test_unresolvable_parent_group_blocks(settings, api, transport, parents):
+    nested = {**TAG_GROUP, "parent_groups": parents}
+    dups = [{**PARENT, "group_id": 121, "name": "dup"}, {**PARENT, "group_id": 122, "name": "dup"}]
+    groups_route(api, groups=(nested, *dups))
+    api.get(f"{DETAILS}{DEV_A}").respond(json=device(DEV_A, AUTO))
+    api.get(url__regex=r"/api/v2/groups/\d+/policies").respond(json={"result": []})
+    others = other_writes(api)
+    result = await run(settings, transport, "ztb_tag_devices", {"device_ids": [DEV_A], "tags": ["kiosk"]})
+    out = result.structured_content
+    assert out["phase"] == "blocked" and any("parent groups resolved" in b for b in out["blockers"])
+    assert not any(parents in b for b in out["blockers"])
+    assert not others.called
+
+
+async def test_unreadable_policies_of_a_parent_block(settings, api, transport):
+    nested = {**TAG_GROUP, "parent_groups": "all-kiosks"}
+    groups_route(api, groups=(nested, {**PARENT, "parent_groups": ""}))
+    api.get(f"{DETAILS}{DEV_A}").respond(json=device(DEV_A, AUTO))
+    api.get("/api/v2/groups/90/policies").respond(json={"result": []})
+    api.get("/api/v2/groups/120/policies").respond(500, json={"message": "boom"})
+    others = other_writes(api)
+    result = await run(settings, transport, "ztb_tag_devices", {"device_ids": [DEV_A], "tags": ["kiosk"]})
+    out = result.structured_content
+    assert out["phase"] == "blocked" and any("policies of affected groups read" in b for b in out["blockers"])
+    assert not others.called
+
+
+async def test_hundred_devices_with_six_tags_fit_one_confirmation(settings, api, transport):
+    ids = [f"{i:08x}-0000-4000-8000-000000000000" for i in range(100)]
+    for d in ids:
+        api.get(f"{DETAILS}{d}").respond(
+            json=device(d, AUTO + [f"user-tag-{n}-with-a-longer-name" for n in range(6)])
+        )
+    groups_route(api, groups=())
+    ask = prompt(confirm=False)
+    result = await run(
+        settings, transport, "ztb_tag_devices", {"device_ids": ids, "tags": ["kiosk"]}, elicitation=ask
+    )
+    out = result.structured_content
+    assert out["phase"] == "cancelled", out.get("blockers")
+    assert len(ask.messages) == 1 and len(ask.messages[0]) < 40_000
+    assert "user-tag-0-with-a-longer-name" not in ask.messages[0]  # only added/removed tags are shown
+    assert ask.messages[0].count("tags added (") == 100
+
+
+@pytest.mark.parametrize("tag", ["kiosk\u200b", "\u202ekiosk", "ki\u2066osk", "kiosk\u0085"])
+async def test_tags_with_invisible_characters_are_refused(settings, api, transport, tag):
+    others = other_writes(api)
+    result = await run(settings, transport, "ztb_tag_devices", {"device_ids": [DEV_A], "tags": [tag]})
+    assert result.is_error and "invisible" in text(result) and not others.called
+
+
+@pytest.mark.parametrize("value", ["Lap\u200btop", "\u202eLaptop", "Laptop\u00ad", "Laptop\u0085"])
+async def test_attribute_values_with_invisible_characters_are_refused(settings, api, transport, value):
+    others = other_writes(api)
+    result = await run(
+        settings, transport, "ztb_update_device_attributes", {"device_id": DEV_A, "changes": {"model": value}}
+    )
+    assert result.is_error and "Invisible" in text(result) and not others.called
+
+
+async def test_plan_id_and_prompt_dont_depend_on_list_order(settings, api, transport):
+    second = {**TAG_GROUP, "group_id": 91, "name": "kiosk-2"}
+    refs = {
+        "result": [
+            {"type": "pbr", "policies": [{"policy_id": 9, "name": "b"}]},
+            {"type": "group", "policies": [{"policy_id": 8, "name": "a"}, {"policy_id": 3, "name": "c"}]},
+        ]
+    }
+    reordered = {
+        "result": [{"type": e["type"], "policies": e["policies"][::-1]} for e in refs["result"][::-1]]
+    }
+    api.get(f"{DETAILS}{DEV_A}").respond(json=device(DEV_A, AUTO))
+    outs, messages = [], []
+    for groups, policies in (((TAG_GROUP, second), refs), ((second, TAG_GROUP), reordered)):
+        groups_route(api, groups=groups)
+        api.get("/api/v2/groups/90/policies").respond(json=policies)
+        api.get("/api/v2/groups/91/policies").respond(json=policies)
+        ask = prompt(confirm=False)
+        result = await run(
+            settings,
+            transport,
+            "ztb_tag_devices",
+            {"device_ids": [DEV_A], "tags": ["kiosk"]},
+            elicitation=ask,
+        )
+        outs.append(result.structured_content)
+        messages.append(ask.messages[0])
+    assert [d["group_id"] for d in outs[0]["dependencies"]] == [90, 91]
+    assert [(p["policy_type"], p["policy_id"]) for p in outs[0]["dependencies"][0]["policies"]] == [
+        ("group", 3),
+        ("group", 8),
+        ("pbr", 9),
+    ]
+    assert outs[0]["plan_id"] == outs[1]["plan_id"] and messages[0] == messages[1]

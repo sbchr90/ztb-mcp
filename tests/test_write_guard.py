@@ -363,6 +363,24 @@ async def test_ok_reply_with_unchanged_state(settings, api, ignorable):
     assert write.call_count == 1  # never resent
 
 
+async def test_verify_with_a_response_keyword_gets_the_write_response(settings, api):
+    api.put("/api/v2/thing/1").respond(json={"result": [{"id": 1, "is_error": True}]})
+    lost = api.put("/api/v2/thing/2").mock(side_effect=httpx.ReadTimeout("lost"))
+    seen = []
+
+    async def verify(ctx, plan, response=None):
+        seen.append(response)
+        return Verification("verified", {"name": "new"})
+
+    async with ZTBClient(settings) as client:
+        await execute(
+            fake_ctx(client), OPTIONS, put_plan(await tenant(client), verify=verify), NO_PROMPT, False
+        )
+        lost_plan = put_plan(await tenant(client), verify=verify, path="/api/v2/thing/2")
+        await execute(fake_ctx(client), OPTIONS, lost_plan, NO_PROMPT, False)
+    assert seen == [{"result": [{"id": 1, "is_error": True}]}, None] and lost.call_count == 1
+
+
 async def test_read_back_message_reaches_the_result(settings, api):
     api.put("/api/v2/thing/1").respond(json={"statusCode": 200})
 
@@ -550,6 +568,19 @@ async def test_scope_checks(settings, api):
         ("DELETE", "/api/v2/device-attributes"),
         ("POST", "/api/v3/device/upload/assets-csv"),
         ("POST", "/api/v3/device/validate/assets-csv"),
+        ("PUT", "/api/v2/groups/quarantine-mac"),
+        ("POST", "/api/v2/group-policies/device-protection/policies"),
+        ("POST", "/api/v2/device-attributes"),
+        ("PUT", "/api/v2/device-attributes/device_ip/10.0.0.1"),
+        ("DELETE", "/api/v2/device-attributes/device_ip/10.0.0.1"),
+        ("POST", "/api/v3/device"),
+        ("PATCH", "/api/v3/settings/nsg/channels/11111111-1111-1111-1111-111111111111/devices"),
+        ("POST", "/api/v2/compromised-device/insert"),
+        ("POST", "/api/v2/scanned-devices"),
+        # repeated slashes are collapsed before matching
+        ("PATCH", "/api/v3//device"),
+        ("DELETE", "//api//v2//groups"),
+        ("PATCH", "/api/v3/device//"),
         ("DELETE", "/api/v2/Gateway/interface/11111111-2222-3333-4444-555555555555"),
         ("POST", "/api/v2/Gateway/interfaces"),
     ],
