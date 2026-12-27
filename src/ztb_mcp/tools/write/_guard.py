@@ -27,6 +27,8 @@ What `execute()` does, in order (every stop before step 5 sends nothing):
 5. sends the request (or the plan's steps) through `ZTBClient.write()`, retried only if the plan
    says it is `safe_to_repeat`. A lost response (timeout, 5xx) is never resent: the plan's
    `verify` reads the target back and reports `verified`, `failed` (nothing applied) or `unknown`.
+   The read-back also runs after a normal reply. For endpoints that answer 200 and silently ignore
+   values (`Plan.ok_may_be_ignored`), a `failed` read-back then raises a ToolError (phase `failed`).
 
 Every terminal phase emits one JSON audit event on the `ztb_mcp.audit` logger (no bodies).
 Phases map onto the stable `status`: preview/blocked/no_change on a dry run -> "dry_run";
@@ -190,6 +192,9 @@ class Verification:
     evidence: Any = None
     results: list[dict[str, Any]] | None = None
     created_ids: list[Any] | None = None  # IDs of objects a create made, found by the read-back
+    # Something the user must know although the write went through (e.g. a stored key was cleared).
+    # Server-written text only, never API content.
+    message: str | None = None
 
 
 @dataclass(frozen=True)
@@ -220,7 +225,13 @@ class Plan:
     checks: tuple[Check, ...] = ()
     recovery: tuple[str, ...] = ()  # how to undo or repair, for the user
     safe_to_repeat: bool = False  # sending it twice has the same effect: transient errors may retry
-    verify: Callable[[Context, "Plan"], Awaitable[Verification]] | None = None  # read-back
+    # The endpoint may answer 200 and store nothing (ZTB ignores some values silently): a `failed`
+    # read-back after a 2xx is then an error, not "accepted". Only for read-backs of stored values
+    # that change at once, never for asynchronous effects (a switchover, an upgrade).
+    ok_may_be_ignored: bool = False
+    # Read-back: `verify(ctx, plan)`. A verify that declares a `response` keyword also gets the
+    # write's response body (None when it was lost), e.g. to report per-row errors of a 200.
+    verify: Callable[..., Awaitable[Verification]] | None = None
     verify_with: dict[str, Any] | None = None  # {tool, arguments}: a read tool that re-checks later
     steps: tuple[Step, ...] = ()  # multi-step plans: sent in order instead of method/path/body
     no_change: bool = False  # the request is already satisfied
@@ -236,6 +247,11 @@ class Plan:
 
     def identity_value(self) -> Any:
         return strip_volatile(self.current) if self.identity is None else self.identity
+
+    def __post_init__(self) -> None:
+        if self.steps and self.ok_may_be_ignored:
+            # _send_steps reports per step and has no read-back-after-OK check (yet).
+            raise ValueError("ok_may_be_ignored is not supported for multi-step plans")
 
     @cached_property
     def plan_id(self) -> str:
@@ -688,13 +704,19 @@ def _result(plan: Plan, status: str, phase: str, operation_id: str, **extra: Any
     return out  # type: ignore[return-value]
 
 
-async def _read_back(ctx: Context, plan: Plan) -> Verification | None:
+async def _read_back(ctx: Context, plan: Plan, response: Any = None) -> Verification | None:
     if plan.verify is None:
         return None
     try:
+        if "response" in inspect.signature(plan.verify).parameters:
+            return await plan.verify(ctx, plan, response=response)
         return await plan.verify(ctx, plan)
     except Exception as exc:  # noqa: BLE001 - a failed read-back is "unknown", never a resend
         return Verification("unknown", {"read_back_error": str(exc)[:200]})
+
+
+def _sentence(text: str) -> str:
+    return text[:1].upper() + text[1:]
 
 
 def _verify_hint(plan: Plan) -> str:
@@ -804,7 +826,8 @@ async def _send_one(ctx: Context, plan: Plan, operation_id: str) -> WriteResult:
                 evidence=verification.evidence,
                 created_ids=verification.created_ids,
                 message=f"{exc}. The response was lost, but a fresh read shows the change was applied "
-                "(phase verified/partial). It was not sent again; do not resend.",
+                "(phase verified/partial). It was not sent again; do not resend."
+                + (f" {verification.message}" if verification.message else ""),
             )
         if verification is not None and verification.phase == "failed":
             raise ToolError(
@@ -815,10 +838,23 @@ async def _send_one(ctx: Context, plan: Plan, operation_id: str) -> WriteResult:
             f"{exc}. The change may or may not have been applied (phase unknown, operation {operation_id}). "
             f"It was not resent: {_verify_hint(plan)} before retrying."
         ) from exc
-    verification = await _read_back(ctx, plan)
+    verification = await _read_back(ctx, plan, response)
     phase = "accepted"
     if verification is not None and verification.phase in ("verified", "partial"):
         phase = verification.phase
+    if plan.ok_may_be_ignored and verification is not None and verification.phase == "failed":
+        # ZTB answered OK but a fresh read shows nothing changed (it ignores some values silently).
+        _audit(plan, "failed", operation_id, reason="not_applied_after_ok")
+        hint = _verify_hint(plan)
+        if plan.method == "POST":
+            hint = f"Don't resend a create blindly: {hint}"
+        else:
+            hint = _sentence(hint)
+        raise ToolError(
+            f"ZTB answered OK, but a fresh read shows the change was not applied (phase failed, "
+            f"operation {operation_id}). ZTB ignores some values without an error. "
+            f"{hint} before trying again."
+        )
     _audit(plan, phase, operation_id)
     out = _result(
         plan,
@@ -829,6 +865,7 @@ async def _send_one(ctx: Context, plan: Plan, operation_id: str) -> WriteResult:
         results=verification.results if verification else None,
         evidence=verification.evidence if verification else None,
         created_ids=verification.created_ids if verification else None,
+        message=verification.message if verification else None,
     )
     if body is not None and plan.show_body:
         out["request"]["body"] = redact(body)  # what was actually sent

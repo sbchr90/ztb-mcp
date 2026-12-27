@@ -77,6 +77,16 @@ from ._guard import (
     tenant_of,
 )
 from ._merge import Patch, UpdateContract, field_diff, is_masked, merge_update
+from ._ospf import (
+    OspfArea,
+    OspfInterfaces,
+    OspfNetworks,
+    OspfPatch,
+    Redistribute,
+    Seconds,
+    plan_create_ospf,
+    plan_update_ospf,
+)
 from ._support import NAME_PATTERN, TEXT_PATTERN, constructed, get_or_status, readback, result_of
 from .configuration import _plan_network
 
@@ -91,6 +101,8 @@ TOOLS = (
     "ztb_create_network",
     "ztb_update_network",
     "ztb_delete_network",
+    "ztb_create_ospf_config",
+    "ztb_update_ospf_config",
 )
 
 INTERFACE_PATTERN = r"^[A-Za-z0-9_.:/-]{1,32}$"
@@ -1567,4 +1579,77 @@ def register(mcp: MCPServer, options: WriteOptions) -> None:
         """Delete a LAN network, effective immediately. The preview shows its VLAN, range and how
         many devices are assigned; it is refused while a static route's next hop lies inside it.
         Asks the user to confirm. ID from ztb_list_networks."""
+        return await execute(ctx, options, plan, answer, dry_run, expected_plan_id)
+
+    @tool(mcp, TOOLS, destructive=False, idempotent=False)
+    async def ztb_create_ospf_config(
+        ctx: Context,
+        cluster_id: ClusterId,
+        area: OspfArea,
+        networks: OspfNetworks,
+        interfaces: OspfInterfaces,
+        plan: Annotated[Plan, Resolve(plan_create_ospf)],
+        answer: confirmation(plan_create_ospf),
+        router_id: Annotated[
+            str | None,
+            Field(
+                max_length=15,
+                description="IPv4 router ID. Default: the one the cluster's OSPF configurations already "
+                "use (ZTB keeps one per VRF), else none (the gateways pick one)",
+            ),
+        ] = None,
+        hello_interval: Annotated[Seconds, Field(description="Hello interval in seconds")] = 10,
+        dead_interval: Annotated[Seconds, Field(description="Dead interval in seconds (> hello)")] = 40,
+        retransmit_interval: Annotated[Seconds, Field(description="Retransmit interval in seconds")] = 5,
+        transmit_delay: Annotated[
+            int | None, Field(ge=1, le=65535, description="Transmit delay in seconds (default: ZTB's)")
+        ] = None,
+        cost: Annotated[
+            int | None, Field(ge=1, le=65535, description="Interface cost (default: from bandwidth)")
+        ] = None,
+        priority: Annotated[int, Field(ge=0, le=255, description="Router priority (0: never DR)")] = 1,
+        bandwidth: Annotated[int, Field(ge=1, le=100000, description="Bandwidth in Mbit/s")] = 100,
+        mtu_ignore: Annotated[bool, Field(description="Ignore MTU mismatches with neighbours")] = False,
+        redistribute: Annotated[
+            Redistribute, Field(description="none, or connected: redistribute connected networks")
+        ] = "none",
+        enabled: Annotated[bool, Field(description="Configuration enabled")] = True,
+        dry_run: DryRun = False,
+        expected_plan_id: ExpectedPlanId = None,
+    ) -> WriteResult:
+        """Add an OSPF configuration (OSPFv2, default VRF) to a cluster: an area on networks inside
+        the cluster's LAN networks, on LAN interfaces every gateway of the cluster has. Active
+        immediately. Networks another OSPF configuration of the cluster already covers are refused,
+        and so are WAN/HA networks, a router ID other than the one the cluster already uses, and sites
+        with more than one cluster. No authentication key can be set here (only in the ZTB admin
+        UI), and there is deliberately no delete tool (disable it instead). Asks the user to
+        confirm. Returns the new configuration's id in created_ids; existing ones are listed by
+        ztb_get_routing_status."""
+        return await execute(ctx, options, plan, answer, dry_run, expected_plan_id)
+
+    @tool(mcp, TOOLS, destructive=True, idempotent=True)
+    async def ztb_update_ospf_config(
+        ctx: Context,
+        cluster_id: ClusterId,
+        ospf_id: Annotated[
+            str,
+            Field(pattern=UUID_PATTERN, description="The configuration's id, from ztb_get_routing_status"),
+        ],
+        changes: OspfPatch,
+        plan: Annotated[Plan, Resolve(plan_update_ospf)],
+        answer: confirmation(plan_update_ospf),
+        clear_fields: Annotated[
+            list[Literal["cost", "transmit_delay"]] | None,
+            Field(description="cost or transmit_delay: back to ZTB's default"),
+        ] = None,
+        dry_run: DryRun = False,
+        expected_plan_id: ExpectedPlanId = None,
+    ) -> WriteResult:
+        """Change an OSPF configuration of a cluster: area, networks (the complete new list), LAN
+        interfaces (set on every current gateway of the cluster), timers, cost, priority, bandwidth,
+        MTU ignore, redistribution or enabled. Every other field, including the stored
+        authentication key, is sent back unchanged; the read-back reports authentication_preserved,
+        and phase partial with a message if ZTB dropped the key. The router ID, VRF and
+        authentication can't be changed here. Asks the user to confirm. IDs from
+        ztb_get_routing_status."""
         return await execute(ctx, options, plan, answer, dry_run, expected_plan_id)

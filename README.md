@@ -4,7 +4,7 @@
 
 A [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server for the **Zscaler Zero Trust Branch (ZTB)** API, read-only by default. It lets AI assistants such as Claude Code and Codex answer questions about a ZTB tenant: sites, gateways, networks (VLANs), HA and routing state, static routes and BGP peers, tunnels, telemetry, alarms, devices, segmentation policies, upgrade readiness and Policy Recommender output.
 
-> **Status:** read-only by default. Started without flags, no tool can change your ZTB configuration. Opt-in [write tools](#write-tools-opt-in) for triage (alarms, compromised devices, Policy Recommender decisions), groups, segmentation policies, configuration (NTP, site and network DNS, DHCP, WAN link monitoring), routing (static routes, BGP peers, networks/VLANs), diagnostics (ISP speed test) and recovery (HA switchover), plus EXPERIMENTAL cluster upgrades, can be enabled per group or per tool, and impactful changes ask you to confirm.
+> **Status:** read-only by default. Started without flags, no tool can change your ZTB configuration. Opt-in [write tools](#write-tools-opt-in) for triage (alarms, compromised devices, Policy Recommender decisions), groups, segmentation policies, configuration (NTP, site and network DNS, DHCP, WAN link monitoring, LAN interface admin state and MTU), routing (static routes, BGP peers, OSPF, networks/VLANs), diagnostics (ISP speed test), recovery (HA switchover) and devices (attributes and tags), plus EXPERIMENTAL cluster upgrades, can be enabled per group or per tool, and impactful changes ask you to confirm.
 
 ## What you can ask
 
@@ -43,8 +43,8 @@ There are 47 read tools, all annotated `readOnlyHint`, plus opt-in [write tools]
 | | `ztb_list_static_routes` | A site's static routes (route `id`, subnet, next hop, interface, metric, enabled, sharing); filter by cluster |
 | | `ztb_list_bgp_peers`, `ztb_get_bgp_peer` | A cluster's BGP peers with route filters (group names resolved), `authentication_configured` (never the password), `addressable`, and the cluster's session status |
 | **Upgrades** | `ztb_get_upgrade_options` | Each member's running and pending version, on-gateway images and capabilities, and the releases; eligibility and intermediate releases are always `unknown` |
-| | `ztb_check_upgrade_readiness` | Pass/fail/unknown checks for a target release (health, roles, freshness, pending upgrades, alarms, tunnels, BGP) and `overall` ready/blocked/unknown |
-| | `ztb_get_upgrade_status` | Inferred upgrade phase (`verified`, `in_progress`, `failed`, `unknown`): ZTB has no upgrade status API |
+| | `ztb_check_upgrade_readiness` | Pass/fail/unknown checks for a target release (health, roles, freshness, pending upgrades, alarms, tunnels, BGP) and `overall` ready/blocked/unknown, plus whether the target image is already on each gateway (`target_image`) |
+| | `ztb_get_upgrade_status` | Inferred upgrade phase (`verified`, `in_progress`, `failed`, `unknown`), including a failed download on a gateway, and each gateway's `target_image`: ZTB has no upgrade status API |
 | **Health & config** | `ztb_get_site_health_report` | One report per site: site, gateways, HA, tunnels, routing, alarms and updates, each `ok`/`degraded`/`down`/`unknown`/`not_configured` with evidence, plus an overall rollup |
 | | `ztb_get_configuration_snapshot` | A redacted snapshot of a cluster's configuration with a sha256 `content_hash` and per-section hashes, for change detection (not a backup) |
 | | `ztb_get_configuration_diff` | Compare the configuration now with an earlier snapshot (structured diff) or its hash; `changed` is null when a section couldn't be read |
@@ -165,20 +165,20 @@ npx @modelcontextprotocol/inspector uv run --directory /path/to/ztb-mcp ztb-mcp
 
 ### Install with uvx
 
-[`uvx`](https://docs.astral.sh/uv/guides/tools/) runs the server straight from a release tag, without a clone or a virtual environment to manage. Pin the tag, so an update is always your decision. Replace `v0.7.0` with the [latest release](https://github.com/sbchr90/ztb-mcp/releases); `--env-file` needs the first release that lists it in the [changelog](CHANGELOG.md).
+[`uvx`](https://docs.astral.sh/uv/guides/tools/) runs the server straight from a release tag, without a clone or a virtual environment to manage. Pin the tag, so an update is always your decision. Replace `v0.8.0` with the [latest release](https://github.com/sbchr90/ztb-mcp/releases); `--env-file` needs v0.7.0 or later.
 
 Under `uvx` the working directory is wherever the client starts the server, so keep the settings in a file of your own and point the server at it:
 
 ```sh
 mkdir -p ~/.config/ztb-mcp
-curl -fsSL https://raw.githubusercontent.com/sbchr90/ztb-mcp/v0.7.0/.env.example -o ~/.config/ztb-mcp/ztb.env
+curl -fsSL https://raw.githubusercontent.com/sbchr90/ztb-mcp/v0.8.0/.env.example -o ~/.config/ztb-mcp/ztb.env
 chmod 600 ~/.config/ztb-mcp/ztb.env    # then edit it: ZTB_API_URL and ZTB_API_KEY
-uvx --from git+https://github.com/sbchr90/ztb-mcp@v0.7.0 ztb-mcp --version
+uvx --from git+https://github.com/sbchr90/ztb-mcp@v0.8.0 ztb-mcp --version
 ```
 
 **Claude Code** (use the absolute path; the config stores only the path, not the key)
 ```sh
-claude mcp add ztb -- uvx --from git+https://github.com/sbchr90/ztb-mcp@v0.7.0 \
+claude mcp add ztb -- uvx --from git+https://github.com/sbchr90/ztb-mcp@v0.8.0 \
   ztb-mcp --env-file /Users/you/.config/ztb-mcp/ztb.env
 ```
 
@@ -187,7 +187,7 @@ claude mcp add ztb -- uvx --from git+https://github.com/sbchr90/ztb-mcp@v0.7.0 \
 [mcp_servers.ztb]
 command = "uvx"
 args = [
-  "--from", "git+https://github.com/sbchr90/ztb-mcp@v0.7.0",
+  "--from", "git+https://github.com/sbchr90/ztb-mcp@v0.8.0",
   "ztb-mcp", "--env-file", "/Users/you/.config/ztb-mcp/ztb.env",
 ]
 ```
@@ -249,6 +249,7 @@ Write tools are **off by default** and invisible to the agent until you enable t
 uv run ztb-mcp --enable-write-tools triage
 uv run ztb-mcp --enable-write-tools triage,groups,policies
 uv run ztb-mcp --enable-write-tools routing,diagnostics
+uv run ztb-mcp --enable-write-tools devices
 uv run ztb-mcp --enable-write-tools ztb_acknowledge_alarms,ztb_snooze_policy_recommendations
 ```
 
@@ -276,6 +277,7 @@ uv run ztb-mcp --enable-write-tools ztb_acknowledge_alarms,ztb_snooze_policy_rec
 | | `ztb_update_dns_settings` | Set the DNS servers of a site or of one network (VLAN) | yes |
 | | `ztb_update_network_dhcp` | Change a network's DHCP service or DHCP profile | yes |
 | | `ztb_update_interface_monitoring` | Change a gateway interface's WAN monitoring probe and retries | yes |
+| | `ztb_update_gateway_interface` | Change the admin state (up/down) or MTU of one LAN interface; WAN, HA, management and bond-member interfaces refused, and so is taking down an interface that something uses (a network, its own IP, a static route or OSPF) | yes |
 | `routing` | `ztb_create_static_route` | Add a site static route (strict CIDR, duplicate subnet + next hop refused, interface checked) | yes |
 | | `ztb_update_static_route` | Change a route's subnet, next hop, interface, metric, enabled, sharing or description (routes with per-gateway next hops refused) | yes |
 | | `ztb_delete_static_route` | Delete one static route | yes |
@@ -285,13 +287,22 @@ uv run ztb-mcp --enable-write-tools ztb_acknowledge_alarms,ztb_snooze_policy_rec
 | | `ztb_create_network` | Create a LAN network (VLAN) on one LAN interface of every gateway of a cluster; VLAN and range validated by ZTB, enforcement on at once | yes |
 | | `ztb_update_network` | Change a LAN network's name (unique within the site), display name, maximum devices, default gateway, zone, or widen its range | yes |
 | | `ztb_delete_network` | Delete a LAN network (refused while a static route points into it; assigned devices are counted) | yes |
-| `upgrades` | `ztb_start_cluster_upgrade` | **EXPERIMENTAL**, never tested live: start ZTB's upgrade of a whole cluster to a release, only if every readiness check passes | yes |
+| | `ztb_create_ospf_config` | Add an OSPF configuration (OSPFv2, default VRF) to a cluster: an area on networks inside its LAN networks, on LAN interfaces of every gateway; no authentication key (set it in the admin UI) | yes |
+| | `ztb_update_ospf_config` | Change an OSPF configuration's area, networks, interfaces, timers, cost, priority, bandwidth, MTU ignore, redistribution or enabled; the stored key is kept, and the read-back checks it survived | yes |
+| `upgrades` | `ztb_start_cluster_upgrade` | **EXPERIMENTAL**, tried once on a lab cluster (the standby's download kept failing): start ZTB's upgrade of a whole cluster to a release, only if every readiness check passes | yes |
 | `recovery` | `ztb_switchover_ha` | Swap master and backup of a healthy 2-member HA cluster, then wait up to about 50 s for the new roles | yes |
 | `diagnostics` | `ztb_run_speed_test` | Run an ISP speed test on a WAN interface (saturates the link; ZTB allows 4 per day per interface) | yes |
+| `devices` | `ztb_update_device_attributes` | Correct a device's manufacturer, model, category, type, operating system or domain (no clearing); lists the device groups and policies it can affect | yes |
+| | `ztb_tag_devices` | Add user tags to up to 100 devices; lists the tag-matching device groups and their policies | yes |
+| | `ztb_untag_devices` | Remove user tags from up to 100 devices | yes |
 
 Group and policy tools only touch objects you own: user groups of type network, MAC or L4 port, and site user policies that aren't part of a policy module, a template, the Policy Recommender or a shadow policy. Everything else is refused with a blocker. Policy tools take an explicit `"any"` for a wildcard group (source and destination have no default; there it means ZTB's built-in `System-Allow-All-Group`, as in ZTB's own policies), refuse an exact duplicate of an existing rule, and add two labelled extras to the preview: a **prediction (local)** of rules the new one would shadow or be shadowed by (groups compared by ID, not by members), and ZTB's own **server validation** (`policychecker`) of the site as it is now. Cluster-level DNS isn't offered: ZTB changes it only through the full cluster update, which also carries HA switchover and upgrade settings. Two more things are deliberately missing: adding a rule to an existing policy (ZTB evaluates each extra rule in its own slot of the site's order, so it can land ahead of other policies; create another policy instead) and DHCP reservations (ZTB can add them but not remove them, and doesn't read them back).
 
-Routing tools: BGP peers created here get a deterministic `bgp_id`; peers with an empty `bgp_id` (created elsewhere) can't be changed or deleted through the API and are refused. BGP create and update are refused on a site with more than one cluster, because ZTB's BGP request names the site, not the cluster. A BGP password is never a tool parameter; an update sends the stored one back server-side, never shows it, and reports `authentication_preserved`. Networks: a zone must already be used by a LAN network of the site, both for new networks and for zone changes, because ZTB stores any zone name unchecked. A range can only be widened (`prefix_length`): ZTB refuses to move a network address or narrow a range, so a widened range can only be undone by deleting and re-creating the network, and ZTB keeps the DHCP range as it was. Overlaps with the site's other networks are checked locally. The VLAN ID can't be changed. The `upgrades` and `recovery` tools are **EXPERIMENTAL**: ZTB has no status, cancel or rollback API for them, so a started upgrade reports phase `accepted` and progress comes from `ztb_get_upgrade_status`, and a switchover is `verified` only if the roles have already swapped.
+Routing tools: BGP peers created here get a deterministic `bgp_id`; peers with an empty `bgp_id` (created elsewhere) can't be changed or deleted through the API and are refused. BGP create and update are refused on a site with more than one cluster, because ZTB's BGP request names the site, not the cluster. A BGP password is never a tool parameter; an update sends the stored one back server-side, never shows it, and reports `authentication_preserved`. Networks: a zone must already be used by a LAN network of the site, both for new networks and for zone changes, because ZTB stores any zone name unchecked. A range can only be widened (`prefix_length`): ZTB refuses to move a network address or narrow a range, so a widened range can only be undone by deleting and re-creating the network, and ZTB keeps the DHCP range as it was. Overlaps with the site's other networks are checked locally. The VLAN ID can't be changed. OSPF: a cluster can have several OSPF configurations, each with its own area, networks and interfaces; networks must lie inside a LAN network of the cluster and not overlap WAN/HA networks or another configuration, and ZTB's single router ID per VRF is enforced. Create and update are refused on sites with more than one cluster (ZTB's request names the site). The OSPF key is never a tool parameter; an update sends the stored one back server-side and reports `authentication_preserved`. There is deliberately no OSPF delete tool: ZTB can delete a single configuration, but that drops the routes OSPF learned at once and can't be undone here (the stored key can't be re-created through this server), so disable a configuration with `enabled: false` instead, or delete it in the admin UI. If ZTB drops the stored key during an update, the result has phase `partial` and a message to re-enter the key in the admin UI. The `upgrades` and `recovery` tools are **EXPERIMENTAL**: ZTB has no status, cancel or rollback API for them, so a started upgrade reports phase `accepted` and progress comes from `ztb_get_upgrade_status`, and a switchover is `verified` only if the roles have already swapped.
+
+Device tools: tags are free text that ZTB stores trimmed and lowercased (no commas). A device's user tags are replaced as a whole, so the tools read every device first and send its full list. `name:value` tags such as `category:computers` are derived by ZTB from the device's attributes and change with them; they can't be set or removed as tags. Dynamic device groups select devices by tag or attribute, so the preview lists in `dependencies` the groups a change can move a device into or out of, the groups they are nested in, and the policies that use them; when ZTB recomputes membership isn't visible through the API. Attributes can only be set, never cleared: an empty value or a reset empties the attribute but leaves its old derived tag behind (and doesn't bring the discovered value back), so the tools never send one, and an attribute that was empty can't be emptied again. Setting an attribute probably marks it as set by a user, so discovery may stop updating it (suspected; the API doesn't show it). A device whose stored tags can't be sent back exactly (a comma in a tag, a tag that isn't trimmed and lowercase, or tags that aren't a list) is refused. ZTB can answer 200 with per-device errors: the read-back checks every device, so the result is `partial` with per-device `results`, or an error when nothing was applied. Quarantine, protection (enforcement), IP assignment, device delete and the asset CSV import are not offered.
+
+Gateway interfaces: `ztb_update_gateway_interface` changes only `admin_state` and `if_mtu` (576-9000, a VLAN subinterface at most its parent's, a parent at least its subinterfaces') of an interface whose type is `lan`. It finds the networks the interface carries (directly, as `<parent>.<vlan>`, or through its subinterfaces) and refuses to take it down while it carries any, while it or a subinterface has an IP address of its own, or while a static route of the site or an OSPF configuration of the cluster names it (if any of these can't be read, it refuses too); a lower MTU on an interface that carries networks is a warning in the confirmation. ZTB answers HTTP 200 even for values it ignores; the tool reads the interface back and fails the call (phase `failed`, not resent) if the stored values didn't change; the gateway applies a stored change within about a minute. The description, the interface's role, IP settings and speed/duplex aren't offered (ZTB ignores the description; the others can cut a gateway off), and neither is deleting an interface.
 
 Not offered: configuration history (ZTB's only source, the MSSP policy dashboard, answers HTTP 403 for API keys), per-gateway upgrades (they need HA sequencing a single request can't express), image download, staging or activation, version restore, cancelling an upgrade, fail-open, and network enforcement or isolation state changes.
 
@@ -424,7 +435,7 @@ src/ztb_mcp/
                 shared helpers
   denylist.py   requests no write tool may ever send (mass, settings, machine-to-machine)
   tools/write/  opt-in write tools (triage, groups, policies, configuration, routing, upgrades,
-                recovery, diagnostics); _guard.py:
+                recovery, diagnostics, devices); _guard.py:
                 gating, confirmation, plan IDs, blockers, dry run, read-back, audit;
                 _merge.py: read-modify-write updates; _support.py: shared validators
 tests/          respx-mocked tests per tool area and write group, plus test_live.py and
@@ -443,8 +454,8 @@ To add a tool:
 
 ## Roadmap
 
-- More write tools, using the same opt-in and confirmation model, once their contracts are verified live: OSPF, templates, policy-module site assignment, device attributes and tags. Gateway-level upgrades and a configuration history wait for ZTB API support.
-- Live verification of the EXPERIMENTAL cluster upgrade tool.
+- More write tools, using the same opt-in and confirmation model, once their contracts are verified live: templates and policy-module site assignment. Gateway-level upgrades and a configuration history wait for ZTB API support.
+- A completed live run of the EXPERIMENTAL cluster upgrade tool (the first lab run stalled on ZTB's image download).
 - MCP authorization (OAuth) for the HTTP transport. (A local Docker image and `uvx` installs from a release tag are done: see [Run with Docker](#run-with-docker) and [Install with uvx](#install-with-uvx).)
 
 ## Contributing

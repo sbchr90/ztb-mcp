@@ -67,6 +67,39 @@ async def test_routing_status_redacts_bgp_psk(api, call):
     assert "do-not-leak" not in result.content[0].text
 
 
+async def test_routing_status_shows_ospf_rows_without_their_key(api, call):
+    _not_configured(api)
+    rows = [
+        {
+            "id": "o-1",
+            "area": "0.0.0.0",
+            "network": "10.0.40.0/24",
+            "authentication_enabled": True,
+            "authentication_type": "MD5",
+            "authentication_password": "ospf-do-not-leak",
+            "key_id": 1,
+            "interface": {"gw-1": "ge2"},
+            "cost": 0,
+        },
+        {
+            "id": "o-2",
+            "area": "1",
+            "network": "10.0.50.0/24",
+            "authentication_enabled": False,
+            "authentication_password": None,
+        },
+    ]
+    api.get("/api/v3/Ospf/config/7").respond(json={"cluster_id": "7", "result": rows})
+    result = await call("ztb_get_routing_status", {"cluster_id": 7})
+    ospf = result.structured_content["ospf"]
+    assert ospf["configured"] is True
+    assert [r["id"] for r in ospf["config"]] == ["o-1", "o-2"]
+    assert [r["authentication_configured"] for r in ospf["config"]] == [True, False]
+    assert ospf["config"][0]["interface"] == {"gw-1": "ge2"} and ospf["config"][0]["cost"] == 0
+    assert "ospf-do-not-leak" not in result.content[0].text
+    assert "authentication_password" not in result.content[0].text
+
+
 async def test_routing_status_reports_a_failing_section_without_failing(api, call):
     _not_configured(api)
     api.get("/api/v3/Bgp/bgpstatus/7").respond(500, json={"message": "boom"})

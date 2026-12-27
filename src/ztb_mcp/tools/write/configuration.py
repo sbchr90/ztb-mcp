@@ -16,6 +16,7 @@ set, and sends the rest back as it was (`_merge.merge_update`). Live-verified sh
   endpoint removes one, `ip-reservations` reads back null, and the entry shows up only in
   `/Network/assignments` with an empty `assignment_type`, so neither the result nor the `type`
   ZTB expects can be checked.
+- Gateway interfaces (LAN only, admin state and MTU): see `_interface.py`.
 - Interface monitoring has no envelope: `{gateway_id, interfaces: [...] | null}`; each interface's
   `status` is live telemetry and is neither compared nor shown.
 Cluster-scope DNS is not offered: its only write path is the full cluster PUT, which also carries
@@ -52,6 +53,7 @@ from ._guard import (
     scope_checks,
     tenant_of,
 )
+from ._interface import InterfacePatch, plan_interface
 from ._merge import Patch, UpdateContract, merge_update
 from ._support import (
     NAME_PATTERN,
@@ -70,6 +72,7 @@ TOOLS = (
     "ztb_update_dns_settings",
     "ztb_update_network_dhcp",
     "ztb_update_interface_monitoring",
+    "ztb_update_gateway_interface",
 )
 
 SITE_HINT = "Use ztb_list_sites to find valid site IDs"
@@ -795,4 +798,25 @@ def register(mcp: MCPServer, options: WriteOptions) -> None:
         """Change WAN link monitoring of one gateway interface: probe address, retry count and
         retry interval. Bad values can cause failovers. Asks the user to confirm. Gateway IDs from
         ztb_list_gateways."""
+        return await execute(ctx, options, plan, answer, dry_run, expected_plan_id)
+
+    @tool(mcp, TOOLS, destructive=True, idempotent=True)
+    async def ztb_update_gateway_interface(
+        ctx: Context,
+        gateway_id: GatewayId,
+        interface_id: Annotated[
+            str,
+            Field(pattern=UUID_PATTERN, description="Interface ID (UUID), from ztb_list_gateway_interfaces"),
+        ],
+        changes: InterfacePatch,
+        plan: Annotated[Plan, Resolve(plan_interface)],
+        answer: confirmation(plan_interface),
+        dry_run: DryRun = False,
+        expected_plan_id: ExpectedPlanId = None,
+    ) -> WriteResult:
+        """Change the admin state (up/down) or MTU of one LAN interface of a gateway. WAN, HA,
+        management, bond-member and unclassified interfaces are refused, and so is taking down an
+        interface that carries a network (VLAN). Every other interface setting is sent back
+        unchanged. Asks the user to confirm. IDs from ztb_list_gateways and
+        ztb_list_gateway_interfaces."""
         return await execute(ctx, options, plan, answer, dry_run, expected_plan_id)

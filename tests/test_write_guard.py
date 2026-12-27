@@ -13,6 +13,7 @@ import pytest
 from mcp import Client
 from mcp.server.elicitation import AcceptedElicitation
 from mcp.server.mcpserver import Context
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.mcpserver.resolve import Resolve
 from mcp.types import ElicitResult
 
@@ -340,6 +341,59 @@ async def test_put_with_lost_response_reads_back_once_and_never_resends(settings
     assert out["evidence"] == {"name": "new"}
 
 
+@pytest.mark.parametrize("ignorable", [True, False])
+async def test_ok_reply_with_unchanged_state(settings, api, ignorable):
+    """A 200 whose read-back shows nothing stored is an error only for plans that say ZTB may
+    ignore the request; otherwise it stays "accepted" (an asynchronous effect may still come)."""
+    write = api.put("/api/v2/thing/1").respond(json={"statusCode": 200})
+
+    async def verify(ctx, plan):
+        return Verification("failed", {"name": "old"})
+
+    async with ZTBClient(settings) as client:
+        plan = put_plan(await tenant(client), verify=verify, ok_may_be_ignored=ignorable)
+        if ignorable:
+            with pytest.raises(
+                ToolError, match="answered OK, but a fresh read shows the change was not applied"
+            ):
+                await execute(fake_ctx(client), OPTIONS, plan, NO_PROMPT, False)
+        else:
+            out = await execute(fake_ctx(client), OPTIONS, plan, NO_PROMPT, False)
+            assert out["status"] == "applied" and out["phase"] == "accepted"
+    assert write.call_count == 1  # never resent
+
+
+async def test_verify_with_a_response_keyword_gets_the_write_response(settings, api):
+    api.put("/api/v2/thing/1").respond(json={"result": [{"id": 1, "is_error": True}]})
+    lost = api.put("/api/v2/thing/2").mock(side_effect=httpx.ReadTimeout("lost"))
+    seen = []
+
+    async def verify(ctx, plan, response=None):
+        seen.append(response)
+        return Verification("verified", {"name": "new"})
+
+    async with ZTBClient(settings) as client:
+        await execute(
+            fake_ctx(client), OPTIONS, put_plan(await tenant(client), verify=verify), NO_PROMPT, False
+        )
+        lost_plan = put_plan(await tenant(client), verify=verify, path="/api/v2/thing/2")
+        await execute(fake_ctx(client), OPTIONS, lost_plan, NO_PROMPT, False)
+    assert seen == [{"result": [{"id": 1, "is_error": True}]}, None] and lost.call_count == 1
+
+
+async def test_read_back_message_reaches_the_result(settings, api):
+    api.put("/api/v2/thing/1").respond(json={"statusCode": 200})
+
+    async def verify(ctx, plan):
+        return Verification("verified", {"name": "new"}, message="the stored key was cleared")
+
+    async with ZTBClient(settings) as client:
+        out = await execute(
+            fake_ctx(client), OPTIONS, put_plan(await tenant(client), verify=verify), NO_PROMPT, False
+        )
+    assert out["phase"] == "verified" and out["message"] == "the stored key was cleared"
+
+
 @pytest.mark.parametrize(
     "extra",
     [
@@ -508,6 +562,30 @@ async def test_scope_checks(settings, api):
         ("POST", "/api/v2/Network/state-transition/cancel/net-1"),
         ("DELETE", "/api/v3/Ospf/config/7"),
         ("POST", "/api/v3/access/importexport/upload/staticroutes"),
+        ("DELETE", "/api/v3/device"),
+        ("PATCH", "/api/v3/device"),
+        ("PATCH", "/api/v2/devices/11111111-1111-1111-1111-111111111111"),
+        ("DELETE", "/api/v2/device-attributes"),
+        ("POST", "/api/v3/device/upload/assets-csv"),
+        ("POST", "/api/v3/device/validate/assets-csv"),
+        ("PUT", "/api/v2/groups/quarantine-mac"),
+        ("POST", "/api/v2/group-policies/device-protection/policies"),
+        ("POST", "/api/v2/device-attributes"),
+        ("PUT", "/api/v2/device-attributes/device_ip/10.0.0.1"),
+        ("DELETE", "/api/v2/device-attributes/device_ip/10.0.0.1"),
+        ("POST", "/api/v3/device"),
+        ("PATCH", "/api/v3/settings/nsg/channels/11111111-1111-1111-1111-111111111111/devices"),
+        ("PUT", "/api/v3/settings/nsg/channels/11111111-1111-1111-1111-111111111111"),
+        ("DELETE", "/api/v3/settings/nsg/channels/11111111-1111-1111-1111-111111111111"),
+        ("POST", "/api/v3/pbr/interface-monitoring/status"),
+        ("POST", "/api/v2/compromised-device/insert"),
+        ("POST", "/api/v2/scanned-devices"),
+        # repeated slashes are collapsed before matching
+        ("PATCH", "/api/v3//device"),
+        ("DELETE", "//api//v2//groups"),
+        ("PATCH", "/api/v3/device//"),
+        ("DELETE", "/api/v2/Gateway/interface/11111111-2222-3333-4444-555555555555"),
+        ("POST", "/api/v2/Gateway/interfaces"),
     ],
 )
 def test_denylisted_requests(method, path):
@@ -545,6 +623,9 @@ def test_denylisted_requests(method, path):
         ("POST", "/api/v2/cluster/upgrade"),
         ("POST", "/api/v2/cluster/initiateSwitchover"),
         ("POST", "/api/v3/Gateway/trigger-speed-test"),
+        ("POST", "/api/v3/device/details/11111111-1111-1111-1111-111111111111"),
+        ("PUT", "/api/v2/devices/tags"),
+        ("PUT", "/api/v2/Gateway/interface/11111111-2222-3333-4444-555555555555"),
     ],
 )
 def test_allowed_requests(method, path):
@@ -777,7 +858,6 @@ async def test_dot_segment_cannot_reach_a_mass_delete(settings, api):
 
 @pytest.mark.parametrize("value", [".", "..", "..."])
 def test_seg_rejects_dot_segments(value):
-    from mcp.server.mcpserver.exceptions import ToolError
 
     from ztb_mcp.tools._common import seg
 

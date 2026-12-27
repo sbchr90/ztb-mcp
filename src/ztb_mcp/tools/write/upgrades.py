@@ -2,7 +2,9 @@
 
 `POST /api/v2/cluster/upgrade {cluster_id, desired_version}` starts ZTB's own cluster upgrade job.
 Its response is only `{statusCode, message, requestKey}`; ZTB has no upgrade status, cancel or
-rollback API. This tool has been tested against a mocked API only, never live.
+rollback API. Tried once live (lab HA pair, 2026-12-27): ZTB accepted it and started on the
+standby gateway, whose `operational_state` then cycled downloading -> download-failed -> standby
+although the target image was already `installed` on both gateways.
 
 The plan runs the shared readiness checks (`tools/upgrades.readiness`): any check that failed or
 can't be decided blocks the call, and a cluster already on the target is "no change". The plan's
@@ -41,6 +43,7 @@ async def _plan_upgrade(ctx: Context, cluster_id: int, target_version: str) -> P
             "operational_state": m.get("operational_state"),
             "health_color": m.get("health_color"),
             "running_version": m.get("running_version"),
+            "target_image": m.get("target_image"),
         }
         for m in ready["members"]
     ]
@@ -64,7 +67,8 @@ async def _plan_upgrade(ctx: Context, cluster_id: int, target_version: str) -> P
         blockers=tuple(() if already else blockers),
         checks=checks,
         warnings=(
-            "EXPERIMENTAL: this tool was never run against a live ZTB tenant",
+            "EXPERIMENTAL: tried once on a lab HA cluster, where ZTB accepted the request but the standby "
+            "gateway's download kept failing although the image was already installed",
             "the gateways reboot into the new release; traffic through the cluster is interrupted while "
             "they do",
             "ZTB has no API to cancel or roll back an upgrade, and none that reports its progress: watch it "
@@ -98,9 +102,9 @@ def register(mcp: MCPServer, options: WriteOptions) -> None:
         dry_run: DryRun = False,
         expected_plan_id: ExpectedPlanId = None,
     ) -> WriteResult:
-        """EXPERIMENTAL (never tested live): start ZTB's software upgrade of every gateway of a
-        cluster to a release. Refused unless every ztb_check_upgrade_readiness check passes. There
-        is no cancel, rollback or status API: the result is phase accepted, and progress is read
-        with ztb_get_upgrade_status. Asks the user to confirm, showing each member's version and
-        role."""
+        """EXPERIMENTAL (tried once on a lab cluster only): start ZTB's software upgrade of every
+        gateway of a cluster to a release. Refused unless every ztb_check_upgrade_readiness check
+        passes. There is no cancel, rollback or status API: the result is phase accepted, and
+        progress is read with ztb_get_upgrade_status. Asks the user to confirm, showing each member's version,
+        role and whether the target image is already on it (target_image)."""
         return await execute(ctx, options, plan, answer, dry_run, expected_plan_id)
