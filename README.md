@@ -43,8 +43,8 @@ There are 47 read tools, all annotated `readOnlyHint`, plus opt-in [write tools]
 | | `ztb_list_static_routes` | A site's static routes (route `id`, subnet, next hop, interface, metric, enabled, sharing); filter by cluster |
 | | `ztb_list_bgp_peers`, `ztb_get_bgp_peer` | A cluster's BGP peers with route filters (group names resolved), `authentication_configured` (never the password), `addressable`, and the cluster's session status |
 | **Upgrades** | `ztb_get_upgrade_options` | Each member's running and pending version, on-gateway images and capabilities, and the releases; eligibility and intermediate releases are always `unknown` |
-| | `ztb_check_upgrade_readiness` | Pass/fail/unknown checks for a target release (health, roles, freshness, pending upgrades, alarms, tunnels, BGP) and `overall` ready/blocked/unknown |
-| | `ztb_get_upgrade_status` | Inferred upgrade phase (`verified`, `in_progress`, `failed`, `unknown`): ZTB has no upgrade status API |
+| | `ztb_check_upgrade_readiness` | Pass/fail/unknown checks for a target release (health, roles, freshness, pending upgrades, alarms, tunnels, BGP) and `overall` ready/blocked/unknown, plus whether the target image is already on each gateway (`target_image`) |
+| | `ztb_get_upgrade_status` | Inferred upgrade phase (`verified`, `in_progress`, `failed`, `unknown`), including a failed download on a gateway, and each gateway's `target_image`: ZTB has no upgrade status API |
 | **Health & config** | `ztb_get_site_health_report` | One report per site: site, gateways, HA, tunnels, routing, alarms and updates, each `ok`/`degraded`/`down`/`unknown`/`not_configured` with evidence, plus an overall rollup |
 | | `ztb_get_configuration_snapshot` | A redacted snapshot of a cluster's configuration with a sha256 `content_hash` and per-section hashes, for change detection (not a backup) |
 | | `ztb_get_configuration_diff` | Compare the configuration now with an earlier snapshot (structured diff) or its hash; `changed` is null when a section couldn't be read |
@@ -289,7 +289,7 @@ uv run ztb-mcp --enable-write-tools ztb_acknowledge_alarms,ztb_snooze_policy_rec
 | | `ztb_delete_network` | Delete a LAN network (refused while a static route points into it; assigned devices are counted) | yes |
 | | `ztb_create_ospf_config` | Add an OSPF configuration (OSPFv2, default VRF) to a cluster: an area on networks inside its LAN networks, on LAN interfaces of every gateway; no authentication key (set it in the admin UI) | yes |
 | | `ztb_update_ospf_config` | Change an OSPF configuration's area, networks, interfaces, timers, cost, priority, bandwidth, MTU ignore, redistribution or enabled; the stored key is kept, and the read-back checks it survived | yes |
-| `upgrades` | `ztb_start_cluster_upgrade` | **EXPERIMENTAL**, never tested live: start ZTB's upgrade of a whole cluster to a release, only if every readiness check passes | yes |
+| `upgrades` | `ztb_start_cluster_upgrade` | **EXPERIMENTAL**, tried once on a lab cluster (the standby's download kept failing): start ZTB's upgrade of a whole cluster to a release, only if every readiness check passes | yes |
 | `recovery` | `ztb_switchover_ha` | Swap master and backup of a healthy 2-member HA cluster, then wait up to about 50 s for the new roles | yes |
 | `diagnostics` | `ztb_run_speed_test` | Run an ISP speed test on a WAN interface (saturates the link; ZTB allows 4 per day per interface) | yes |
 | `devices` | `ztb_update_device_attributes` | Correct a device's manufacturer, model, category, type, operating system or domain (no clearing); lists the device groups and policies it can affect | yes |
@@ -455,7 +455,7 @@ To add a tool:
 ## Roadmap
 
 - More write tools, using the same opt-in and confirmation model, once their contracts are verified live: templates and policy-module site assignment. Gateway-level upgrades and a configuration history wait for ZTB API support.
-- Live verification of the EXPERIMENTAL cluster upgrade tool.
+- A completed live run of the EXPERIMENTAL cluster upgrade tool (the first lab run stalled on ZTB's image download).
 - MCP authorization (OAuth) for the HTTP transport. (A local Docker image and `uvx` installs from a release tag are done: see [Run with Docker](#run-with-docker) and [Install with uvx](#install-with-uvx).)
 
 ## Contributing

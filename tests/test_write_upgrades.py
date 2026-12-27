@@ -1,5 +1,5 @@
 """EXPERIMENTAL cluster upgrade: readiness as blockers, no_change at target, stable plan, no resend.
-Mock-only by design (never live-tested)."""
+Mocked here; one lab run so far (see the module docstring of tools/write/upgrades.py)."""
 
 import httpx
 import pytest
@@ -45,6 +45,7 @@ async def test_ready_cluster_is_upgraded_after_confirmation(settings, api, trans
     message = ask.messages[0]
     assert GW_A in message and GW_B in message and "8.0.0" in message and "master" in message
     assert "last_poll_updated" not in message  # no timestamps: the question must not change per round
+    assert '"target_image": "absent"' in message  # the mocked gateways only carry their running image
 
 
 async def test_any_failed_or_unknown_check_blocks(settings, api, transport):
