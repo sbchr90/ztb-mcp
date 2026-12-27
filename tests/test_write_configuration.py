@@ -72,6 +72,7 @@ async def test_configuration_tools_are_registered(settings, transport):
         "ztb_update_dns_settings",
         "ztb_update_network_dhcp",
         "ztb_update_interface_monitoring",
+        "ztb_update_gateway_interface",
     }  # no DHCP reservations: add-only, no removal, no read-back (lab-verified)
     dns = tools["ztb_update_dns_settings"].input_schema["properties"]["scope"]
     assert "cluster" not in json.dumps(dns)

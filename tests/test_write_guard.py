@@ -514,6 +514,8 @@ async def test_scope_checks(settings, api):
         ("DELETE", "/api/v2/device-attributes"),
         ("POST", "/api/v3/device/upload/assets-csv"),
         ("POST", "/api/v3/device/validate/assets-csv"),
+        ("DELETE", "/api/v2/Gateway/interface/11111111-2222-3333-4444-555555555555"),
+        ("POST", "/api/v2/Gateway/interfaces"),
     ],
 )
 def test_denylisted_requests(method, path):
@@ -553,6 +555,7 @@ def test_denylisted_requests(method, path):
         ("POST", "/api/v3/Gateway/trigger-speed-test"),
         ("POST", "/api/v3/device/details/11111111-1111-1111-1111-111111111111"),
         ("PUT", "/api/v2/devices/tags"),
+        ("PUT", "/api/v2/Gateway/interface/11111111-2222-3333-4444-555555555555"),
     ],
 )
 def test_allowed_requests(method, path):

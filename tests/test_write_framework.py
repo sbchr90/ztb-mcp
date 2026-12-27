@@ -484,3 +484,15 @@ def test_write_tools_never_reference_forbidden_endpoints():
         source = path.read_text()
         for forbidden in FORBIDDEN_IN_WRITE_TOOLS:
             assert forbidden not in source, f"{path.name} references {forbidden}"
+
+
+def test_gateway_interface_paths_are_only_read_or_put():
+    """The interface paths can't be in FORBIDDEN_IN_WRITE_TOOLS (the interface tool reads the list
+    and PUTs one interface), so check the other methods statically: no DELETE of an interface, no
+    POST of a gateway's whole interface list (the guard's denylist blocks both as well)."""
+    for path in (TOOLS_DIR / "write").glob("*.py"):
+        source = path.read_text()
+        for match in re.finditer(r'method="(\w+)",\s*path=f?"/api/v2/Gateway/interface', source):
+            assert match.group(1) == "PUT", f"{path.name} sends {match.group(1)} to a gateway interface"
+        for match in re.finditer(r'([\s\S]{0,40})"/api/v2/Gateway/interfaces"', source):
+            assert re.search(r"api_get\(\s*ctx,\s*$", match.group(1)), f"{path.name}: {match.group(0)}"

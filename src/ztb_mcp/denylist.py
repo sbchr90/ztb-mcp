@@ -53,6 +53,8 @@ _BY_METHOD: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
         ("PATCH", r"^/api/v3/device/?$"),  # bulk attributes, carries quarantine and protection
         ("PATCH", r"^/api/v2/devices/[^/]+/?$"),  # device enforcement status (Airgapped) and assignment
         ("DELETE", r"^/api/v2/device-attributes/?$"),  # every device's discovered attributes
+        ("DELETE", r"^/api/v2/Gateway/interface/"),  # removes a gateway interface, no undo
+        ("POST", r"^/api/v2/Gateway/interfaces/?$"),  # replaces a gateway's interface inventory
     )
 )
 # Writes addressed by name: names aren't unique identifiers (ZTB answers them inconsistently), so
