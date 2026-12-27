@@ -4,7 +4,7 @@
 
 A [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server for the **Zscaler Zero Trust Branch (ZTB)** API, read-only by default. It lets AI assistants such as Claude Code and Codex answer questions about a ZTB tenant: sites, gateways, networks (VLANs), HA and routing state, static routes and BGP peers, tunnels, telemetry, alarms, devices, segmentation policies, upgrade readiness and Policy Recommender output.
 
-> **Status:** read-only by default. Started without flags, no tool can change your ZTB configuration. Opt-in [write tools](#write-tools-opt-in) for triage (alarms, compromised devices, Policy Recommender decisions), groups, segmentation policies, configuration (NTP, site and network DNS, DHCP, WAN link monitoring), routing (static routes, BGP peers, networks/VLANs) and diagnostics (ISP speed test), plus EXPERIMENTAL cluster upgrades and HA switchover, can be enabled per group or per tool, and impactful changes ask you to confirm.
+> **Status:** read-only by default. Started without flags, no tool can change your ZTB configuration. Opt-in [write tools](#write-tools-opt-in) for triage (alarms, compromised devices, Policy Recommender decisions), groups, segmentation policies, configuration (NTP, site and network DNS, DHCP, WAN link monitoring), routing (static routes, BGP peers, networks/VLANs), diagnostics (ISP speed test) and recovery (HA switchover), plus EXPERIMENTAL cluster upgrades, can be enabled per group or per tool, and impactful changes ask you to confirm.
 
 ## What you can ask
 
@@ -196,7 +196,7 @@ uv run ztb-mcp --enable-write-tools ztb_acknowledge_alarms,ztb_snooze_policy_rec
 | | `ztb_update_network` | Change a LAN network's name (unique within the site), display name, maximum devices, default gateway, zone, or widen its range | yes |
 | | `ztb_delete_network` | Delete a LAN network (refused while a static route points into it; assigned devices are counted) | yes |
 | `upgrades` | `ztb_start_cluster_upgrade` | **EXPERIMENTAL**, never tested live: start ZTB's upgrade of a whole cluster to a release, only if every readiness check passes | yes |
-| `recovery` | `ztb_switchover_ha` | **EXPERIMENTAL**, never tested live: swap master and backup of a healthy 2-member HA cluster | yes |
+| `recovery` | `ztb_switchover_ha` | Swap master and backup of a healthy 2-member HA cluster, then wait up to 90 s for the new roles | yes |
 | `diagnostics` | `ztb_run_speed_test` | Run an ISP speed test on a WAN interface (saturates the link; ZTB allows 4 per day per interface) | yes |
 
 Group and policy tools only touch objects you own: user groups of type network, MAC or L4 port, and site user policies that aren't part of a policy module, a template, the Policy Recommender or a shadow policy. Everything else is refused with a blocker. Policy tools take an explicit `"any"` for a wildcard group (source and destination have no default; there it means ZTB's built-in `System-Allow-All-Group`, as in ZTB's own policies), refuse an exact duplicate of an existing rule, and add two labelled extras to the preview: a **prediction (local)** of rules the new one would shadow or be shadowed by (groups compared by ID, not by members), and ZTB's own **server validation** (`policychecker`) of the site as it is now. Cluster-level DNS isn't offered: ZTB changes it only through the full cluster update, which also carries HA switchover and upgrade settings. Two more things are deliberately missing: adding a rule to an existing policy (ZTB evaluates each extra rule in its own slot of the site's order, so it can land ahead of other policies; create another policy instead) and DHCP reservations (ZTB can add them but not remove them, and doesn't read them back).
@@ -351,7 +351,7 @@ To add a tool:
 ## Roadmap
 
 - More write tools, using the same opt-in and confirmation model, once their contracts are verified live: OSPF, templates, policy-module site assignment, device attributes and tags. Gateway-level upgrades and a configuration history wait for ZTB API support.
-- Live verification of the EXPERIMENTAL upgrade and switchover tools.
+- Live verification of the EXPERIMENTAL cluster upgrade tool.
 - MCP prompts and resources.
 - Authentication for the HTTP transport, and `uvx` packaging. (A local Docker image is done: see [Run with Docker](#run-with-docker).)
 

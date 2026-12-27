@@ -7,7 +7,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-## [0.6.0] - 2026-12-26
+### Changed
+- `ztb_switchover_ha` is no longer EXPERIMENTAL: it was tested on a live HA cluster. ZTB swaps the roles within about a minute, so the tool now waits up to about 90 seconds for the new roles and reports `verified` (with `reads` in the evidence) instead of `accepted` straight away.
+
+### Fixed
+- The changelog date of 0.6.0 (it was released on 2026-12-27).
+
+## [0.6.0] - 2026-12-27
 
 ### Added
 - `ztb_update_network` can change a LAN network's default gateway (inside its range) and zone (a LAN zone the site already uses), and widen its range with `prefix_length`. ZTB can't narrow a range again or move the network address, so the confirmation says a widened range can only be undone by re-creating the network. Overlaps with the site's other networks are refused.
