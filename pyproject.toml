@@ -1,6 +1,6 @@
 [project]
 name = "ztb-mcp"
-version = "0.6.0"
+version = "0.7.0"
 description = "MCP server for the Zscaler Zero Trust Branch (ZTB) API"
 readme = "README.md"
 license = "MIT"
@@ -19,6 +19,22 @@ ztb-mcp = "ztb_mcp.server:main"
 [build-system]
 requires = ["uv_build>=0.14.0,<0.15.0"]
 build-backend = "uv_build"
+
+# What ships in the sdist and wheel: the ztb_mcp package plus pyproject.toml, README.md and LICENSE
+# (uv_build adds nothing else from the project root). uv_build does not read .gitignore, so local
+# material that must never ship is excluded explicitly as well; tests/test_packaging.py builds both
+# archives and checks them against an allowlist.
+[tool.uv.build-backend]
+module-name = "ztb_mcp"
+module-root = "src"
+source-exclude = [
+    "**/.env", "**/.env.*", "**/*.pem", "**/*.key", "**/*.crt", "**/*.p12", "**/*.pfx",
+    "**/swagger.json", "**/protocols", "**/certs", "**/.claude", "src/**/*.md",
+]
+wheel-exclude = [
+    "**/.env", "**/.env.*", "**/*.pem", "**/*.key", "**/*.crt", "**/*.p12", "**/*.pfx",
+    "**/swagger.json", "**/protocols", "**/certs", "**/.claude", "**/*.md",
+]
 
 [dependency-groups]
 dev = [
@@ -42,6 +58,7 @@ addopts = "-m 'not live and not docker and not live_write'"
 [tool.ruff]
 line-length = 110
 target-version = "py312"
+extend-exclude = [".claude"]  # agent worktrees live there
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "SIM"]

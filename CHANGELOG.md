@@ -7,7 +7,26 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-## [0.6.0] - 2026-12-26
+## [0.7.0] - 2026-12-27
+
+### Added
+- MCP prompts `ztb_triage_site`, `ztb_investigate_alarms`, `ztb_review_upgrade_readiness` and `ztb_explain_traffic_decision`: read-only workflows that guide the assistant through the read tools. Their arguments are validated, and their text holds only tool names and your arguments, never ZTB data.
+- MCP resources `ztb://guide/write-safety` (dry runs, `expected_plan_id`, confirmation, and which write tools are enabled) and `ztb://guide/tool-map` (which tool supplies each ID parameter, generated from the registered tools).
+- `--env-file PATH` flag and `ZTB_ENV_FILE` variable: read settings from a file of your choice instead of `./.env`, for example when a client starts the server with `uvx --from git+https://github.com/sbchr90/ztb-mcp@<tag>`. A named file that is missing or unreadable stops the server at startup. The README shows how to register a pinned `uvx` install in Claude Code and Codex without secrets in the client config.
+
+### Changed
+- **Breaking:** `--transport streamable-http` refuses to start unless `ZTB_MCP_HTTP_TOKEN` is set to a token of at least 32 characters. Clients must send it as `Authorization: Bearer <token>`; the README shows how to register Claude Code and Codex without writing the token into their config files. stdio is unchanged.
+- **Breaking:** `--host` accepts only `127.0.0.1` (the default) or `localhost`. The HTTP transport can no longer be bound to other interfaces.
+- `ztb_switchover_ha` is no longer EXPERIMENTAL: it was tested on a live HA cluster. ZTB swaps the roles within about a minute, so the tool now waits up to about 50 seconds for the new roles and reports `verified` (with `reads` in the evidence) instead of `accepted` straight away.
+
+### Fixed
+- The changelog date of 0.6.0 (it was released on 2026-12-27).
+
+### Security
+- The streamable-http transport now checks a bearer token on every request (`ZTB_MCP_HTTP_TOKEN`, compared in constant time) and answers HTTP 401 without it. It also only accepts the `Host` values `127.0.0.1:<port>` and `localhost:<port>` and browser `Origin`s on exactly those, which blocks DNS-rebinding attacks from web pages.
+- Built packages (sdist and wheel) exclude `.env*` files, certificates and keys, `swagger.json`, `protocols/`, `certs/` and `.claude/` even when they sit inside the source tree, and a test checks both archives against an allowlist.
+
+## [0.6.0] - 2026-12-27
 
 ### Added
 - `ztb_update_network` can change a LAN network's default gateway (inside its range) and zone (a LAN zone the site already uses), and widen its range with `prefix_length`. ZTB can't narrow a range again or move the network address, so the confirmation says a widened range can only be undone by re-creating the network. Overlaps with the site's other networks are refused.
@@ -120,7 +139,8 @@ First release.
 - `ztb-mcp --version`. The version is read from `pyproject.toml`.
 - MIT license.
 
-[Unreleased]: https://github.com/sbchr90/ztb-mcp/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/sbchr90/ztb-mcp/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/sbchr90/ztb-mcp/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/sbchr90/ztb-mcp/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/sbchr90/ztb-mcp/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/sbchr90/ztb-mcp/compare/v0.3.0...v0.4.0

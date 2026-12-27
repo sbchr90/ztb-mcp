@@ -1,4 +1,4 @@
-"""EXPERIMENTAL HA switchover: preconditions, preview, read-back. Mock-only by design."""
+"""HA switchover: preconditions, preview, polling read-back."""
 
 from datetime import UTC, datetime, timedelta
 
@@ -7,8 +7,24 @@ import pytest
 
 from tests._write import call, other_writes, prompt, sent, tool_schemas
 from tests.test_tools_upgrades import GW_A, GW_B, member, mock_cluster, pair
+from ztb_mcp.tools.write import recovery
 
 pytestmark = pytest.mark.usefixtures("no_retry_sleep")
+
+
+@pytest.fixture
+def waits(monkeypatch):
+    """The read-back's polling delays, recorded instead of slept. Test hooks run per wait."""
+    seen: list[float] = []
+    hooks: dict[int, object] = {}
+
+    async def fake_sleep(seconds):
+        seen.append(seconds)
+        if len(seen) in hooks:
+            hooks[len(seen)]()
+
+    monkeypatch.setattr("ztb_mcp.tools.write.recovery.sleep", fake_sleep)
+    return seen, hooks
 
 
 async def run(settings, transport, **kw):
@@ -40,11 +56,24 @@ async def test_switchover_swaps_roles_and_verifies(settings, api, transport):
     assert f"gw-master ({GW_A}) master -> backup" in ask.messages[0]
 
 
-async def test_switchover_not_yet_swapped_stays_accepted(settings, api, transport):
+async def test_switchover_polls_until_the_roles_swap(settings, api, transport, waits):
     mock_cluster(api, pair())
-    api.post("/api/v2/cluster/initiateSwitchover").respond(json={"statusCode": 200})
+    write = api.post("/api/v2/cluster/initiateSwitchover").respond(json={"statusCode": 200})
+    seen, hooks = waits
+    hooks[2] = lambda: mock_cluster(
+        api, [member(GW_A, "backup", "standby"), member(GW_B, "master", "active")]
+    )
+    out = (await run(settings, transport, elicitation=prompt())).structured_content
+    assert out["phase"] == "verified" and write.call_count == 1
+    assert out["evidence"]["reads"] == 3 and seen == [recovery.VERIFY_INTERVAL] * 2
+
+
+async def test_switchover_not_yet_swapped_stays_accepted(settings, api, transport, waits):
+    mock_cluster(api, pair())
+    write = api.post("/api/v2/cluster/initiateSwitchover").respond(json={"statusCode": 200})
     out = (await run(settings, transport, elicitation=prompt())).structured_content
     assert out["phase"] == "accepted" and out["verify_with"]["tool"] == "ztb_get_ha_status"
+    assert write.call_count == 1 and len(waits[0]) == recovery.VERIFY_READS - 1
 
 
 @pytest.mark.parametrize(
