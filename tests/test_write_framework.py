@@ -480,6 +480,7 @@ FORBIDDEN_IN_WRITE_TOOLS = (
     "quarantine-mac",
     "device-protection",
     "nsg/channels",
+    "interface-monitoring/status",
     "compromised-device/insert",
     "scanned-devices",
 )

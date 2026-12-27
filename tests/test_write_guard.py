@@ -575,6 +575,9 @@ async def test_scope_checks(settings, api):
         ("DELETE", "/api/v2/device-attributes/device_ip/10.0.0.1"),
         ("POST", "/api/v3/device"),
         ("PATCH", "/api/v3/settings/nsg/channels/11111111-1111-1111-1111-111111111111/devices"),
+        ("PUT", "/api/v3/settings/nsg/channels/11111111-1111-1111-1111-111111111111"),
+        ("DELETE", "/api/v3/settings/nsg/channels/11111111-1111-1111-1111-111111111111"),
+        ("POST", "/api/v3/pbr/interface-monitoring/status"),
         ("POST", "/api/v2/compromised-device/insert"),
         ("POST", "/api/v2/scanned-devices"),
         # repeated slashes are collapsed before matching

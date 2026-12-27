@@ -39,7 +39,6 @@ from ._common import (
     Section,
     SiteId,
     api_get,
-    api_get_optional,
     api_get_section,
     cluster_index,
     fetch_all,
@@ -321,11 +320,17 @@ def shape_ospf_config(row: dict[str, Any]) -> dict[str, Any]:
 
 async def cluster_ospf_configs(ctx: Context, cluster_id: int) -> list[dict[str, Any]]:
     """Every OSPF configuration row of a cluster, raw (the key included: never return these rows as
-    they are). [] when the cluster has none (statusCode 204)."""
-    body = await api_get_optional(ctx, f"/api/v3/Ospf/config/{seg(cluster_id)}")
-    rows = (body or {}).get("result") if isinstance(body, dict) else None
-    if not isinstance(rows, list):
+    they are). [] only for the explicit "none" envelope (statusCode 204). Write plans and read-backs
+    rely on this list, so it is strict: any HTTP error or unexpected reply raises a ToolError
+    (plans then send nothing, read-backs report "unknown") instead of reading as "no OSPF"."""
+    body = await api_get(ctx, f"/api/v3/Ospf/config/{seg(cluster_id)}")
+    if isinstance(body, dict) and body.get("statusCode") == 204:
         return []
+    rows = body.get("result") if isinstance(body, dict) else None
+    if not isinstance(rows, list):
+        raise ToolError(
+            "The cluster's OSPF configurations came back in an unexpected form; nothing was changed."
+        )
     return [r for r in rows if isinstance(r, dict) and cluster_int(r) in (None, cluster_id)]
 
 

@@ -578,7 +578,7 @@ def _error_rows(response: Any) -> dict[str, Any] | None:
     return {
         str(r.get("device_id")).lower(): r.get("message")
         for r in rows
-        if isinstance(r, dict) and r.get("is_error")
+        if isinstance(r, dict) and r.get("is_error") is True
     }
 
 

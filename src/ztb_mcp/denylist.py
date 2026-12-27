@@ -62,6 +62,9 @@ _BY_METHOD: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
         ("PUT", r"^/api/v2/groups/quarantine-mac/?$"),  # quarantines MAC addresses
         ("POST", r"^/api/v2/group-policies/device-protection/policies/?$"),  # device protection policy
         ("PATCH", r"^/api/v3/settings/nsg/channels/[^/]+/devices/?$"),  # bulk channel assignment
+        ("PUT", r"^/api/v3/settings/nsg/channels/"),  # tenant-wide NSG channel settings
+        ("DELETE", r"^/api/v3/settings/nsg/channels/"),
+        ("POST", r"^/api/v3/pbr/interface-monitoring/status/?$"),  # gateway-reported link telemetry
         ("POST", r"^/api/v2/compromised-device/insert/?$"),  # threat reports come from the gateways
         ("POST", r"^/api/v2/scanned-devices/?$"),  # scan results come from the gateways
         ("DELETE", r"^/api/v2/Gateway/interface/"),  # removes a gateway interface, no undo

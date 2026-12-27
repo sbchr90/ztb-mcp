@@ -248,6 +248,11 @@ class Plan:
     def identity_value(self) -> Any:
         return strip_volatile(self.current) if self.identity is None else self.identity
 
+    def __post_init__(self) -> None:
+        if self.steps and self.ok_may_be_ignored:
+            # _send_steps reports per step and has no read-back-after-OK check (yet).
+            raise ValueError("ok_may_be_ignored is not supported for multi-step plans")
+
     @cached_property
     def plan_id(self) -> str:
         """sha256 over the full structured change: tenant, tool, request, targets, the state it was
@@ -710,6 +715,10 @@ async def _read_back(ctx: Context, plan: Plan, response: Any = None) -> Verifica
         return Verification("unknown", {"read_back_error": str(exc)[:200]})
 
 
+def _sentence(text: str) -> str:
+    return text[:1].upper() + text[1:]
+
+
 def _verify_hint(plan: Plan) -> str:
     if not plan.verify_with:
         return "check the current state"
@@ -817,7 +826,8 @@ async def _send_one(ctx: Context, plan: Plan, operation_id: str) -> WriteResult:
                 evidence=verification.evidence,
                 created_ids=verification.created_ids,
                 message=f"{exc}. The response was lost, but a fresh read shows the change was applied "
-                "(phase verified/partial). It was not sent again; do not resend.",
+                "(phase verified/partial). It was not sent again; do not resend."
+                + (f" {verification.message}" if verification.message else ""),
             )
         if verification is not None and verification.phase == "failed":
             raise ToolError(
@@ -835,11 +845,15 @@ async def _send_one(ctx: Context, plan: Plan, operation_id: str) -> WriteResult:
     if plan.ok_may_be_ignored and verification is not None and verification.phase == "failed":
         # ZTB answered OK but a fresh read shows nothing changed (it ignores some values silently).
         _audit(plan, "failed", operation_id, reason="not_applied_after_ok")
-        evidence = json.dumps(verification.evidence or {}, default=str, sort_keys=True)[:500]
+        hint = _verify_hint(plan)
+        if plan.method == "POST":
+            hint = f"Don't resend a create blindly: {hint}"
+        else:
+            hint = _sentence(hint)
         raise ToolError(
             f"ZTB answered OK, but a fresh read shows the change was not applied (phase failed, "
-            f"operation {operation_id}; evidence {evidence}). ZTB ignores some values without an error. "
-            f"{_verify_hint(plan).capitalize()} before trying again."
+            f"operation {operation_id}). ZTB ignores some values without an error. "
+            f"{hint} before trying again."
         )
     _audit(plan, phase, operation_id)
     out = _result(
