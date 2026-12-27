@@ -57,8 +57,11 @@ def _cluster_id(value: str | int | None) -> int:
 
 
 def _ip(value: str | None, name: str) -> str:
+    text = (value or "").strip()
     try:
-        return str(ipaddress.ip_address((value or "").strip()))
+        if "%" in text:  # an IPv6 zone ID is free text that str() would put into the prompt
+            raise ValueError
+        return str(ipaddress.ip_address(text))
     except ValueError:
         raise _invalid(f"{name} must be an IPv4 or IPv6 address") from None
 

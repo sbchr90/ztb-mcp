@@ -35,8 +35,10 @@ from ._support import readback
 GROUP = "recovery"
 TOOLS = ("ztb_switchover_ha",)
 SWITCHOVER_STATES = frozenset({"active", "standby"})
-VERIFY_READS = 7  # one at once, then every VERIFY_INTERVAL seconds: about 90 s in all
-VERIFY_INTERVAL = 15.0
+# One read at once, then every VERIFY_INTERVAL seconds: about 50 s in all, under Codex's default
+# 60 s tool timeout. Both lab switchovers showed the new roles within 30-50 s.
+VERIFY_READS = 6
+VERIFY_INTERVAL = 10.0
 
 
 def _member(m: dict[str, Any]) -> dict[str, Any]:
@@ -120,7 +122,7 @@ async def _plan_switchover(ctx: Context, cluster_id: int) -> Plan:
         checks=tuple(checks),
         warnings=(
             "traffic through the cluster may be interrupted briefly while the roles change",
-            "ZTB swaps the roles within about a minute; this call waits up to 90 s for the read-back",
+            "ZTB swaps the roles within about a minute; this call waits up to 50 s for the read-back",
         ),
         safe_to_repeat=False,
         verify=verify,
@@ -143,6 +145,6 @@ def register(mcp: MCPServer, options: WriteOptions) -> None:
     ) -> WriteResult:
         """Make the backup gateway of a 2-member HA cluster the master and the master the backup.
         Refused unless both members are green, operational, recently polled and not mid-upgrade.
-        Asks the user to confirm, then waits up to about 90 s for ZTB to report the new roles
+        Asks the user to confirm, then waits up to about 50 s for ZTB to report the new roles
         ("verified"); "accepted" means they had not changed yet: check with ztb_get_ha_status."""
         return await execute(ctx, options, plan, answer, dry_run, expected_plan_id)

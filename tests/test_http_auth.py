@@ -15,6 +15,7 @@ from mcp.client.streamable_http import streamable_http_client
 from pydantic import SecretStr
 
 from ztb_mcp import server
+from ztb_mcp.config import Settings
 from ztb_mcp.http_auth import HttpConfigError, StaticTokenVerifier, check_token, http_security
 from ztb_mcp.server import build_server, http_app_options
 
@@ -286,3 +287,14 @@ def test_stdio_needs_no_token(monkeypatch, settings):
     monkeypatch.setattr(server.MCPServer, "run", fake_run)
     server.main()
     assert seen == {"transport": "stdio"}
+
+
+def test_localhost_still_binds_the_loopback_address(token):
+    options = server.http_app_options(http_security(SecretStr(token), "localhost", PORT))
+    assert options["host"] == "127.0.0.1"
+    assert f"localhost:{PORT}" in options["transport_security"].allowed_hosts
+
+
+def test_token_whitespace_and_quotes_from_env_files_are_stripped(settings, token):
+    parsed = Settings(api_url=settings.api_url, api_key="test-key", mcp_http_token=f' "{token}" \n')
+    assert parsed.mcp_http_token.get_secret_value() == token

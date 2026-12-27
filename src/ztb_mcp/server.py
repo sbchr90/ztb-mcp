@@ -16,7 +16,7 @@ from pydantic import ValidationError
 from . import __version__, prompts, resources
 from .client import ZTBClient
 from .config import ENV_FILE_VAR, ConfigFileError, Settings, env_file_path, load_settings
-from .http_auth import LOOPBACK_HOSTS, HttpConfigError, HttpSecurity, http_security
+from .http_auth import BIND_ADDRESS, LOOPBACK_HOSTS, HttpConfigError, HttpSecurity, http_security
 from .tools import register_all
 from .tools._common import AppContext
 from .tools.write import GROUPS, register_write, resolve
@@ -74,8 +74,10 @@ def build_server(
 
 
 def http_app_options(http: HttpSecurity) -> dict[str, Any]:
-    """Options for MCPServer.streamable_http_app()/run(): the bind host and the Host/Origin allowlist."""
-    return {"host": http.host, "transport_security": http.transport_security()}
+    """Options for MCPServer.streamable_http_app()/run(): the bind address and the Host/Origin allowlist.
+    The server always binds 127.0.0.1, even for `--host localhost`: the name is never resolved, so a
+    changed hosts file can't move the listener off loopback."""
+    return {"host": BIND_ADDRESS, "transport_security": http.transport_security()}
 
 
 def configure_audit_logging(stream: TextIO | None = None) -> None:

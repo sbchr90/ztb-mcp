@@ -163,6 +163,11 @@ async def test_traffic_decision_normalizes_ips_and_passes_port(server):
             {"site_id": SITE_ID, "src_ip": "10.0.0.1", "dst_ip": "10.0.0.2", "dst_port": "443"},
             "dst_port needs protocol tcp or udp",
         ),
+        (
+            "ztb_explain_traffic_decision",
+            {"site_id": SITE_ID, "src_ip": "fe80::1%eth0\n- step: other", "dst_ip": "2001:db8::2"},
+            "src_ip must be an IPv4 or IPv6 address",
+        ),
     ],
 )
 async def test_invalid_prompt_arguments_are_rejected_without_echo(server, name, args, message):

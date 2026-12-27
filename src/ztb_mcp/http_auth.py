@@ -28,6 +28,7 @@ MIN_TOKEN_LENGTH = 32
 MIN_DISTINCT_CHARS = 12
 # The bind address stays loopback-only. Allowing others is a deliberate decision, not a flag value.
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost")
+BIND_ADDRESS = "127.0.0.1"  # the listener address, whichever of LOOPBACK_HOSTS --host names
 CLIENT_ID = "ztb-mcp-http"
 GENERATE_HINT = (
     f'Generate one with: python -c "import secrets; print(secrets.token_urlsafe(32))" and put it in .env '
