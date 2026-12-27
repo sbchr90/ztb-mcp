@@ -7,6 +7,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-27
+
 ### Added
 - MCP prompts `ztb_triage_site`, `ztb_investigate_alarms`, `ztb_review_upgrade_readiness` and `ztb_explain_traffic_decision`: read-only workflows that guide the assistant through the read tools. Their arguments are validated, and their text holds only tool names and your arguments, never ZTB data.
 - MCP resources `ztb://guide/write-safety` (dry runs, `expected_plan_id`, confirmation, and which write tools are enabled) and `ztb://guide/tool-map` (which tool supplies each ID parameter, generated from the registered tools).
@@ -137,7 +139,8 @@ First release.
 - `ztb-mcp --version`. The version is read from `pyproject.toml`.
 - MIT license.
 
-[Unreleased]: https://github.com/sbchr90/ztb-mcp/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/sbchr90/ztb-mcp/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/sbchr90/ztb-mcp/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/sbchr90/ztb-mcp/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/sbchr90/ztb-mcp/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/sbchr90/ztb-mcp/compare/v0.3.0...v0.4.0

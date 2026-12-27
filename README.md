@@ -165,20 +165,20 @@ npx @modelcontextprotocol/inspector uv run --directory /path/to/ztb-mcp ztb-mcp
 
 ### Install with uvx
 
-[`uvx`](https://docs.astral.sh/uv/guides/tools/) runs the server straight from a release tag, without a clone or a virtual environment to manage. Pin the tag, so an update is always your decision. Replace `vX.Y.Z` with the [latest release](https://github.com/sbchr90/ztb-mcp/releases); `--env-file` needs the first release that lists it in the [changelog](CHANGELOG.md).
+[`uvx`](https://docs.astral.sh/uv/guides/tools/) runs the server straight from a release tag, without a clone or a virtual environment to manage. Pin the tag, so an update is always your decision. Replace `v0.7.0` with the [latest release](https://github.com/sbchr90/ztb-mcp/releases); `--env-file` needs the first release that lists it in the [changelog](CHANGELOG.md).
 
 Under `uvx` the working directory is wherever the client starts the server, so keep the settings in a file of your own and point the server at it:
 
 ```sh
 mkdir -p ~/.config/ztb-mcp
-curl -fsSL https://raw.githubusercontent.com/sbchr90/ztb-mcp/vX.Y.Z/.env.example -o ~/.config/ztb-mcp/ztb.env
+curl -fsSL https://raw.githubusercontent.com/sbchr90/ztb-mcp/v0.7.0/.env.example -o ~/.config/ztb-mcp/ztb.env
 chmod 600 ~/.config/ztb-mcp/ztb.env    # then edit it: ZTB_API_URL and ZTB_API_KEY
-uvx --from git+https://github.com/sbchr90/ztb-mcp@vX.Y.Z ztb-mcp --version
+uvx --from git+https://github.com/sbchr90/ztb-mcp@v0.7.0 ztb-mcp --version
 ```
 
 **Claude Code** (use the absolute path; the config stores only the path, not the key)
 ```sh
-claude mcp add ztb -- uvx --from git+https://github.com/sbchr90/ztb-mcp@vX.Y.Z \
+claude mcp add ztb -- uvx --from git+https://github.com/sbchr90/ztb-mcp@v0.7.0 \
   ztb-mcp --env-file /Users/you/.config/ztb-mcp/ztb.env
 ```
 
@@ -187,7 +187,7 @@ claude mcp add ztb -- uvx --from git+https://github.com/sbchr90/ztb-mcp@vX.Y.Z \
 [mcp_servers.ztb]
 command = "uvx"
 args = [
-  "--from", "git+https://github.com/sbchr90/ztb-mcp@vX.Y.Z",
+  "--from", "git+https://github.com/sbchr90/ztb-mcp@v0.7.0",
   "ztb-mcp", "--env-file", "/Users/you/.config/ztb-mcp/ztb.env",
 ]
 ```
