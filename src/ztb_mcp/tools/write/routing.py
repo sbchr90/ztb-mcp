@@ -21,6 +21,13 @@ Lab-verified behaviour this module relies on (2026-12-26):
   length) are digit strings; the response `result` is the new record. A new network comes up with
   enforcement on. Updates reuse the configuration module's read-modify-write. `DELETE
   /api/v2/Network/delete/{id}` removes the network.
+- Network updates (`PUT /api/v2/Network/update/{id}`): `ip_range` can't be changed (HTTP 400 "IpRange
+  can not be changed"), and `subnet` can only be widened ("Subnet cannot be greater than existing"),
+  which can't be undone except by deleting the network. ZTB keeps the DHCP range as it was. A
+  `default_gateway` outside the range is refused by ZTB. A `zone` is stored **without any check**
+  (`WAN Zone` and names that don't exist are accepted), so the plan only allows LAN zones that the
+  site's LAN networks already use. ZTB's ip-range-validation reports a network's own range as taken,
+  so overlaps of a widened range are checked locally against the site's other networks.
 No `from __future__ import annotations` (see _guard.py).
 """
 
@@ -928,15 +935,34 @@ async def _plan_delete_bgp(ctx: Context, cluster_id: int, bgp_id: str) -> Plan:
 
 
 class NetworkPatch(Patch):
-    """Network fields to change. Omitted fields stay as they are. The VLAN ID can't be changed, and
-    subnet or zone changes are not offered: ZTB's overlap check reports a network's own range as
-    taken, so such a change can't be validated beforehand."""
+    """Network fields to change. Omitted fields stay as they are. The VLAN ID and the network
+    address can't be changed (ZTB refuses both): to move a network, delete and re-create it."""
 
     name: Annotated[
         str | None, Field(pattern=NETWORK_NAME_PATTERN, description="Name (max 16 characters)")
     ] = None
     display_name: Annotated[str | None, Field(pattern=NAME_PATTERN, description="Display name")] = None
     max_devices: Annotated[int | None, Field(ge=1, le=65535, description="Maximum number of devices")] = None
+    default_gateway: Annotated[
+        str | None,
+        Field(max_length=15, description="Gateway IP: a host address inside the network's range"),
+    ] = None
+    zone: Annotated[
+        str | None,
+        Field(
+            pattern=NAME_PATTERN,
+            description="LAN zone already used by a LAN network of the site (WAN/HA zones are refused)",
+        ),
+    ] = None
+    prefix_length: Annotated[
+        int | None,
+        Field(
+            ge=8,
+            le=30,
+            description="Widen the range to this prefix length (smaller number). ZTB can't narrow it "
+            "again: undoing it means deleting and re-creating the network",
+        ),
+    ] = None
 
 
 def _zones(rows: list[dict[str, Any]]) -> list[str]:
@@ -1134,37 +1160,117 @@ async def _plan_create_network(
     )
 
 
+def _stored_range(record: dict[str, Any]) -> ipaddress.IPv4Network | ipaddress.IPv6Network | None:
+    try:
+        return ipaddress.ip_network(f"{record.get('ip_range')}/{record.get('subnet')}", strict=False)
+    except ValueError:
+        return None
+
+
+def _range_blockers(
+    network: dict[str, Any], others: list[dict[str, Any]], prefix: int
+) -> tuple[list[str], ipaddress.IPv4Network | ipaddress.IPv6Network | None]:
+    """(blockers, the widened range) for a new prefix length. ZTB only widens a range."""
+    current = _stored_range(network)
+    if current is None:
+        return ["the network's stored range can't be read"], None
+    if prefix > current.prefixlen:
+        return [
+            f"ZTB can't narrow a network (/{current.prefixlen} to /{prefix}): delete and re-create it"
+        ], None
+    try:
+        wider = ipaddress.ip_network(f"{network.get('ip_range')}/{prefix}", strict=True)
+    except ValueError:
+        start = ipaddress.ip_network(f"{network.get('ip_range')}/{prefix}", strict=False).network_address
+        return [
+            f"{current.network_address} is not the start of a /{prefix} (that would be {start}), and ZTB "
+            "can't move a network's address: delete and re-create it"
+        ], None
+    blockers = []
+    for row in others:
+        existing = _stored_range(row)
+        if existing is not None and existing.version == wider.version and existing.overlaps(wider):
+            blockers.append(f"{wider} overlaps network {row.get('name')!r} ({existing})")
+    return blockers, wider
+
+
 async def _plan_update_network(ctx: Context, network_id: str, changes: NetworkPatch) -> Plan:
     values = changes.model_dump(exclude_unset=True)
+    for key in ("name", "display_name", "max_devices", "default_gateway", "zone", "prefix_length"):
+        if key in values and values[key] is None:
+            raise ToolError(f"null is not a value here ({key}): omit it to keep the stored value")
     if values.get("max_devices") is not None:
         values["max_devices"] = str(values["max_devices"])  # stored as a digit string
     if not values:
-        raise ToolError("Nothing to change: set name, display_name or max_devices")
+        raise ToolError(
+            "Nothing to change: set name, display_name, max_devices, default_gateway, zone or prefix_length"
+        )
     blockers: list[str] = []
-    if values.get("name") is not None:
-        # Network names identify networks in ZTB's UI (and the create read-back): keep them unique.
+    warnings: list[str] = []
+    if values.keys() & {"name", "zone", "prefix_length", "default_gateway"}:
         network = await get_network(ctx, network_id)
         site = (await cluster_index(ctx)).sites.get(cluster_int(network))
+        rows: list[dict[str, Any]] = []
         if site is None:
-            blockers.append("the network's site can't be determined, so the new name can't be checked")
+            blockers.append("the network's site can't be determined, so the change can't be checked")
         else:
             fetched = await site_networks(ctx, site["site_id"])
             if not fetched.complete:
                 blockers.append(f"the site's network list is incomplete ({fetched.reason})")
+            rows = [r for r in fetched.rows if isinstance(r, dict)]
+        others = [r for r in rows if str(r.get("id")) != network_id]
+        if values.get("name") is not None:
+            # Network names identify networks in ZTB's UI (and the create read-back): keep them unique.
             wanted = values["name"].casefold()
-            if any(
-                isinstance(r, dict)
-                and str(r.get("id")) != network_id
-                and str(r.get("name", "")).casefold() == wanted
-                for r in fetched.rows
-            ):
+            if any(str(r.get("name", "")).casefold() == wanted for r in others):
                 blockers.append(f"the site already has another network named {values['name']!r}")
+        effective = _stored_range(network)
+        if "prefix_length" in values:
+            prefix = values.pop("prefix_length")
+            values["subnet"] = str(prefix)  # an unchanged prefix leaves no diff: no_change
+            if effective is None or prefix != effective.prefixlen:
+                found, wider = _range_blockers(network, others, prefix)
+                blockers += found
+                if wider is not None:
+                    effective = wider
+                warnings += [
+                    "ZTB can't narrow a network again: undoing this means deleting and re-creating it",
+                    "the DHCP range is not widened with it (it stays as stored)",
+                ]
+        if "default_gateway" in values:
+            gateway = ip(values["default_gateway"], "default_gateway")
+            values["default_gateway"] = str(gateway)
+            if effective is None:
+                blockers.append("the network's range can't be read, so the gateway can't be checked")
+            elif gateway not in effective or gateway in (
+                effective.network_address,
+                effective.broadcast_address,
+            ):
+                blockers.append(f"default_gateway must be a host address inside {effective}")
+        if "zone" in values:
+            # ZTB stores any zone string unchecked (WAN Zone and unknown names included).
+            wanted_zone = values["zone"].strip().casefold()
+            known = {z.casefold(): z for z in _zones(rows)}
+            if wanted_zone in NON_LAN_ZONES:
+                blockers.append(f"zone {values['zone']!r} is a WAN or HA zone: LAN networks only")
+            elif wanted_zone not in known:
+                blockers.append(
+                    f"zone {values['zone']!r} is not used by any LAN network of this site (zones in use: "
+                    f"{', '.join(sorted(known.values())[:20]) or 'none'})"
+                )
+            else:
+                values["zone"] = known[wanted_zone]
+                if values["zone"] != network.get("zone"):
+                    warnings.append(
+                        "the policies of the new zone apply to devices on this network immediately"
+                    )
     return await _plan_network(
         ctx,
         "ztb_update_network",
         network_id,
         values,
         f"change network {network_id}",
+        warnings=tuple(warnings),
         lan_only=True,
         extra_blockers=tuple(blockers),
         verify_with={"tool": "ztb_get_network", "arguments": {"network_id": network_id}},
@@ -1442,9 +1548,11 @@ def register(mcp: MCPServer, options: WriteOptions) -> None:
         dry_run: DryRun = False,
         expected_plan_id: ExpectedPlanId = None,
     ) -> WriteResult:
-        """Change a LAN network's name, display name or maximum device count. Every other setting
-        is sent back unchanged (DHCP and DNS have their own tools). Subnet, zone and VLAN changes are
-        not offered. Asks the user to confirm. ID from ztb_list_networks."""
+        """Change a LAN network: name, display name, maximum devices, default gateway (inside its
+        range), zone (a LAN zone the site already uses) or prefix_length (widen only: ZTB can't
+        narrow it again or move the network address; overlaps with the site's networks are refused).
+        Every other setting is sent back unchanged (DHCP and DNS have their own tools); the VLAN ID
+        can't be changed. Asks the user to confirm. ID from ztb_list_networks."""
         return await execute(ctx, options, plan, answer, dry_run, expected_plan_id)
 
     @tool(mcp, TOOLS, destructive=True, idempotent=True)

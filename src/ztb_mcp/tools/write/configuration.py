@@ -398,6 +398,9 @@ class _NetworkPut(Patch):
     name: Any = None
     display_name: Any = None
     max_devices: Any = None
+    default_gateway: Any = None
+    zone: Any = None
+    subnet: Any = None
 
 
 def _coerce(field_name: str, value: Any) -> tuple[Any, bool]:

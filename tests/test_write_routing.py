@@ -973,3 +973,98 @@ async def test_delete_network_plan_id_ignores_devices_coming_and_going(settings,
         await run(settings, transport, "ztb_delete_network", args, elicitation=prompt())
     ).structured_content
     assert delete.call_count == 1 and out["observed"] == {"assigned_devices": 4}, out
+
+
+# ---- network range, gateway and zone changes -----------------------------------------------------
+
+
+def update_network(api, rows, after_put):
+    """Mocks for ztb_update_network: the GET returns `after_put` once the PUT was sent."""
+    network_routes(api, rows)
+    get = api.get(f"/api/v2/Network/get/{NET_ID}").respond(json={"result": stored()})
+    write = api.put(f"/api/v2/Network/update/{NET_ID}").mock(
+        side_effect=lambda r: (
+            get.respond(json={"result": {**stored(), **after_put}}),
+            httpx.Response(200, json={}),
+        )[1]
+    )
+    return write
+
+
+async def test_update_network_widens_the_range(settings, api, transport):
+    neighbour = lan("eeeeeeee-0000-0000-0000-000000000009", name="lan-2", tag="42", ip_range="10.0.42.0")
+    write = update_network(api, [lan(), neighbour], {"subnet": "23"})
+    others = other_writes(api)
+    ask = prompt()
+    args = {"network_id": NET_ID, "changes": {"prefix_length": 23}}
+    out = (await run(settings, transport, "ztb_update_network", args, elicitation=ask)).structured_content
+    body = sent(write)
+    assert body["subnet"] == "23" and body["ip_range"] == "10.0.40.0" and "prefix_length" not in body
+    assert out["diff"] == [{"field": "subnet", "before": "24", "after": "23"}]
+    assert out["phase"] == "verified" and not others.called
+    assert (
+        "can't narrow a network again" in ask.messages[0] and "DHCP range is not widened" in ask.messages[0]
+    )
+
+
+@pytest.mark.parametrize(
+    ("changes", "rows", "blocker"),
+    [
+        ({"prefix_length": 25}, [], "can't narrow a network"),
+        ({"prefix_length": 20}, [], "is not the start of a /20 (that would be 10.0.32.0)"),
+        (
+            {"prefix_length": 23},
+            [lan("eeeeeeee-0000-0000-0000-000000000009", name="lan-2", tag="41", ip_range="10.0.41.0")],
+            "overlaps network 'lan-2'",
+        ),
+        ({"default_gateway": "10.0.50.1"}, [], "host address inside 10.0.40.0/24"),
+        ({"default_gateway": "10.0.40.0"}, [], "host address inside"),
+        ({"default_gateway": "10.0.40.255"}, [], "host address inside"),
+        ({"zone": "WAN Zone"}, [], "WAN or HA zone"),
+        ({"zone": "Nowhere Zone"}, [], "not used by any LAN network of this site"),
+    ],
+)
+async def test_update_network_range_gateway_and_zone_blockers(
+    settings, api, transport, changes, rows, blocker
+):
+    network_routes(api, [lan(), *rows])
+    api.get(f"/api/v2/Network/get/{NET_ID}").respond(json={"result": stored()})
+    others = other_writes(api)
+    args = {"network_id": NET_ID, "changes": changes}
+    out = (await run(settings, transport, "ztb_update_network", args)).structured_content
+    assert out["phase"] == "blocked" and not others.called, out
+    assert any(blocker in b for b in out["blockers"]), out["blockers"]
+
+
+async def test_update_network_gateway_inside_a_widened_range(settings, api, transport):
+    write = update_network(api, [lan()], {"subnet": "23", "default_gateway": "10.0.41.254"})
+    args = {"network_id": NET_ID, "changes": {"prefix_length": 23, "default_gateway": "10.0.41.254"}}
+    out = (
+        await run(settings, transport, "ztb_update_network", args, elicitation=prompt())
+    ).structured_content
+    assert sent(write)["default_gateway"] == "10.0.41.254" and out["phase"] == "verified", out
+
+
+async def test_update_network_moves_to_a_zone_the_site_uses(settings, api, transport):
+    guest = lan(
+        "eeeeeeee-0000-0000-0000-000000000009",
+        name="guest",
+        tag="50",
+        ip_range="10.0.50.0",
+        zone="Guest Zone",
+    )
+    write = update_network(api, [lan(), guest, WAN], {"zone": "Guest Zone"})
+    ask = prompt()
+    args = {"network_id": NET_ID, "changes": {"zone": "guest zone"}}
+    out = (await run(settings, transport, "ztb_update_network", args, elicitation=ask)).structured_content
+    assert sent(write)["zone"] == "Guest Zone"  # the stored spelling, not the caller's
+    assert out["phase"] == "verified" and "policies of the new zone apply" in ask.messages[0]
+
+
+async def test_update_network_same_prefix_is_no_change(settings, api, transport):
+    network_routes(api, [lan()])
+    api.get(f"/api/v2/Network/get/{NET_ID}").respond(json={"result": stored()})
+    others = other_writes(api)
+    args = {"network_id": NET_ID, "changes": {"prefix_length": 24}}
+    out = (await run(settings, transport, "ztb_update_network", args)).structured_content
+    assert out["phase"] == "no_change" and not others.called

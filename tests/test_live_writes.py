@@ -119,7 +119,7 @@ async def test_lab_writes(lab):
         lans = await _lab_lans(call, site_id, clusters[0]["cluster_id"])
         await _static_route(call, site_id, lans[0])
         await _network_and_bgp(
-            call, site_id, clusters[0]["cluster_id"], lans[0], single_cluster=len(clusters) == 1
+            call, site_id, clusters[0]["cluster_id"], lans, single_cluster=len(clusters) == 1
         )
 
 
@@ -206,7 +206,7 @@ async def _group_and_policy(call, site_id: str) -> None:
 
 ROUTE_DESTINATION = "203.0.113.0/24"  # RFC 5737 documentation range
 LAB_VLANS = range(3900, 4000)
-LAB_THIRD_OCTETS = range(0, 50)
+LAB_THIRD_OCTETS = range(0, 100, 2)  # even: a /24 there can be widened to a /23
 PRIVATE_ASNS = (64512, 64513)
 
 
@@ -283,8 +283,9 @@ async def _free_network(call, cluster_id: int, lan: dict[str, Any], name: str) -
 
 
 async def _network_and_bgp(
-    call, site_id: str, cluster_id: int, lan: dict[str, Any], *, single_cluster: bool
+    call, site_id: str, cluster_id: int, lans: list[dict[str, Any]], *, single_cluster: bool
 ) -> None:
+    lan = lans[0]
     name = PREFIX + uuid.uuid4().hex[:3]  # network names are at most 16 characters
     network_id = None
     try:
@@ -298,6 +299,7 @@ async def _network_and_bgp(
             "ztb_update_network", {"network_id": network_id, "changes": {"display_name": name + " u"}}
         )
         assert updated["phase"] == "verified", updated
+        await _network_range_and_zone(call, network_id, args, lans)
     finally:
         if network_id is None:
             listing = await call(
@@ -311,6 +313,36 @@ async def _network_and_bgp(
             )
             gone = await call("ztb_delete_network", {"network_id": network_id})
             assert gone["phase"] == "verified", gone
+
+
+async def _network_range_and_zone(
+    call, network_id: str, args: dict[str, Any], lans: list[dict[str, Any]]
+) -> None:
+    """Gateway, zone and range changes on the test network (lab-verified ZTB rules: a range can only
+    be widened, a zone is stored unchecked so the tool restricts it)."""
+    import ipaddress
+
+    net = ipaddress.ip_network(args["network"])
+    gateway = str(net.network_address + 254)
+    moved = await call(
+        "ztb_update_network", {"network_id": network_id, "changes": {"default_gateway": gateway}}
+    )
+    assert moved["phase"] == "verified", moved
+    other_zone = next((n["zone"] for n in lans if n["zone"] != args["zone"]), None)
+    if other_zone:
+        rezoned = await call(
+            "ztb_update_network", {"network_id": network_id, "changes": {"zone": other_zone}}
+        )
+        assert rezoned["phase"] == "verified", rezoned
+    refused = await call("ztb_update_network", {"network_id": network_id, "changes": {"zone": "WAN Zone"}})
+    assert refused["phase"] == "blocked" and refused["status"] == "cancelled", refused
+    widen = {"network_id": network_id, "changes": {"prefix_length": net.prefixlen - 1}}
+    preview = await call("ztb_update_network", {**widen, "dry_run": True})
+    if preview["phase"] == "preview":  # only when aligned and the next range is free
+        widened = await call("ztb_update_network", widen)
+        assert widened["phase"] == "verified", widened
+        current = await call("ztb_get_network", {"network_id": network_id})
+        assert current.get("prefix_length") == net.prefixlen - 1, current
 
 
 async def _bgp_peer(call, cluster_id: int, network: str) -> None:

@@ -72,6 +72,6 @@ async def test_live_cleanup_deletes_the_route_and_network_even_if_a_step_fails()
     with pytest.raises(AssertionError):
         await live._static_route(fake_call, "site-1", lan)
     with pytest.raises(AssertionError):
-        await live._network_and_bgp(fake_call, "site-1", 7, lan, single_cluster=False)
+        await live._network_and_bgp(fake_call, "site-1", 7, [lan], single_cluster=False)
     assert "ztb_delete_static_route" in calls and "ztb_delete_network" in calls, calls
     assert len(seen["network"]) <= 16 and seen["network"].startswith(live.PREFIX)

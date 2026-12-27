@@ -7,6 +7,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-26
+
+### Added
+- `ztb_update_network` can change a LAN network's default gateway (inside its range) and zone (a LAN zone the site already uses), and widen its range with `prefix_length`. ZTB can't narrow a range again or move the network address, so the confirmation says a widened range can only be undone by re-creating the network. Overlaps with the site's other networks are refused.
+
 ## [0.5.0] - 2026-12-26
 
 ### Added
@@ -115,7 +120,8 @@ First release.
 - `ztb-mcp --version`. The version is read from `pyproject.toml`.
 - MIT license.
 
-[Unreleased]: https://github.com/sbchr90/ztb-mcp/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/sbchr90/ztb-mcp/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/sbchr90/ztb-mcp/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/sbchr90/ztb-mcp/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/sbchr90/ztb-mcp/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/sbchr90/ztb-mcp/compare/v0.2.0...v0.3.0
