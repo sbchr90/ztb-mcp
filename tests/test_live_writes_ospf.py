@@ -109,7 +109,7 @@ async def ospf_cycle(call, cleanup, cluster_id: int, network: str, interface: st
         assert out["phase"] == "verified", out
         again = await call(
             "ztb_update_ospf_config",
-            {"cluster_id": cluster_id, "ospf_id": ospf_id, "changes": {"area": "1"}, "dry_run": True},
+            {"cluster_id": cluster_id, "ospf_id": ospf_id, "changes": {"area": "0.0.0.1"}, "dry_run": True},
         )
         assert again["phase"] == "no_change"
 

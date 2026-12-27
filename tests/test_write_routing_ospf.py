@@ -310,14 +310,51 @@ async def test_update_ospf_config_keeps_the_key_server_side(settings, api, trans
 
 
 async def test_update_ospf_config_reports_a_lost_key(settings, api, transport):
-    state = routes(api, [row()], after=[row(enabled=False, key=None)])
+    # ZTB cleared the key but left authentication on
+    state = routes(api, [row()], after=[row(enabled=False, key=None, authentication_enabled=True)])
     api.put("/api/v3/Ospf/config").mock(side_effect=writes(state))
     args = {"cluster_id": 7, "ospf_id": OSPF_ID, "changes": {"enabled": False}}
     out = (
         await run(settings, transport, "ztb_update_ospf_config", args, elicitation=prompt())
     ).structured_content
-    assert out["phase"] == "accepted" and out["evidence"]["authentication_preserved"] is False
-    assert "admin UI" in out["evidence"]["warning"]
+    # The requested value is stored, but the key the plan sent back is gone: partial, not verified.
+    assert out["status"] == "applied" and out["phase"] == "partial"
+    assert out["evidence"]["authentication_preserved"] is False and out["evidence"]["persisted"] is True
+    assert "entered again in the ZTB admin UI" in out["message"] and KEY not in out["message"]
+
+
+async def test_update_ospf_config_lost_key_and_unapplied_values_is_unknown(settings, api, transport):
+    state = routes(api, [row()], after=[row(key=None)])  # enabled still true, key gone
+    api.put("/api/v3/Ospf/config").mock(side_effect=writes(state))
+    args = {"cluster_id": 7, "ospf_id": OSPF_ID, "changes": {"enabled": False}}
+    out = (
+        await run(settings, transport, "ztb_update_ospf_config", args, elicitation=prompt())
+    ).structured_content
+    assert out["phase"] == "accepted" and out["evidence"]["persisted"] is None
+    assert "admin UI" in out["message"]
+
+
+async def test_update_ospf_config_ignored_after_200_is_an_error(settings, api, transport):
+    state = routes(api, [row()], after=[row()])  # ZTB answered 200 but stored nothing
+    write = api.put("/api/v3/Ospf/config").mock(side_effect=writes(state))
+    args = {"cluster_id": 7, "ospf_id": OSPF_ID, "changes": {"hello_interval": 5, "dead_interval": 20}}
+    result = await run(settings, transport, "ztb_update_ospf_config", args, elicitation=prompt())
+    assert result.is_error and "not applied" in text(result) and write.call_count == 1
+    assert KEY not in text(result)
+
+
+async def test_create_ospf_config_ignored_after_200_is_an_error(settings, api, transport):
+    state = routes(api, [], after=[])
+    write = api.post("/api/v3/Ospf/config").mock(side_effect=writes(state))
+    result = await run(settings, transport, "ztb_create_ospf_config", CREATE, elicitation=prompt())
+    assert result.is_error and "not applied" in text(result) and write.call_count == 1
+
+
+async def test_create_ospf_config_other_new_row_is_unknown_not_failed(settings, api, transport):
+    state = routes(api, [], after=[created("10.0.50.0/25")])
+    api.post("/api/v3/Ospf/config").mock(side_effect=writes(state))
+    result = await run(settings, transport, "ztb_create_ospf_config", CREATE, elicitation=prompt())
+    assert not result.is_error and result.structured_content["phase"] == "accepted"
 
 
 async def test_update_ospf_config_read_back_ignores_the_nulled_auth_type(settings, api, transport):
@@ -344,8 +381,11 @@ async def test_update_ospf_config_without_authentication_sends_the_stored_null(s
 
 
 async def test_update_ospf_config_networks_interfaces_and_clear(settings, api, transport):
-    stored = row(cost=30, interface={GW_A: "ge2", "cccccccc-0000-0000-0000-000000000009": "ge2"})
-    state = routes(api, [stored], after=[stored])
+    stale = "cccccccc-0000-0000-0000-000000000009"  # a gateway no longer in the cluster
+    stored = row(cost=30, interface={GW_A: "ge2", stale: "ge2"})
+    wanted = {GW_A: "ge3", GW_B: "ge3"}
+    after = {**stored, "network": "10.0.40.0/24,10.0.50.0/24", "cost": 0, "interface": wanted}
+    state = routes(api, [stored], after=[after])
     write = api.put("/api/v3/Ospf/config").mock(side_effect=writes(state))
     args = {
         "cluster_id": 7,
@@ -357,11 +397,54 @@ async def test_update_ospf_config_networks_interfaces_and_clear(settings, api, t
         },
         "clear_fields": ["cost"],
     }
-    await run(settings, transport, "ztb_update_ospf_config", args, elicitation=prompt())
+    dry = (
+        await run(settings, transport, "ztb_update_ospf_config", {**args, "dry_run": True})
+    ).structured_content
+    assert {"field": f"interface.{stale}", "before": "ge2", "after": None} in dry["diff"]
+    assert {"field": f"interface.{GW_B}", "before": None, "after": "ge3"} in dry["diff"]
+    assert any("not in the cluster any more" in w for w in dry["warnings"])
+    out = (
+        await run(settings, transport, "ztb_update_ospf_config", args, elicitation=prompt())
+    ).structured_content
     body = sent(write)
     assert body["network"] == "10.0.40.0/24,10.0.50.0/24" and body["cost"] == 0
-    # nested objects merge: the cluster's gateways get the new interfaces, other keys stay
-    assert body["interface"] == {GW_A: "ge3", GW_B: "ge3", "cccccccc-0000-0000-0000-000000000009": "ge2"}
+    # the map is replaced as a whole: exactly the cluster's gateways, the stale one dropped
+    assert body["interface"] == wanted and out["phase"] == "verified"
+
+
+async def test_update_ospf_config_fills_an_empty_site_id_from_the_cluster(settings, api, transport):
+    stored = row(site_id="")
+    state = routes(api, [stored], after=[{**stored, "hello_interval": 5}])
+    write = api.put("/api/v3/Ospf/config").mock(side_effect=writes(state))
+    args = {"cluster_id": 7, "ospf_id": OSPF_ID, "changes": {"hello_interval": 5}}
+    dry = (
+        await run(settings, transport, "ztb_update_ospf_config", {**args, "dry_run": True})
+    ).structured_content
+    assert dry["phase"] == "preview" and any("no site stored" in w for w in dry["warnings"])
+    await run(settings, transport, "ztb_update_ospf_config", args, elicitation=prompt())
+    assert sent(write)["site_id"] == SITE_ID
+
+
+@pytest.mark.parametrize(("stored", "given"), [("0.0.0.0", "0"), ("1", "0.0.0.1"), ("0.0.0.1", "1")])
+async def test_update_ospf_config_equivalent_area_is_no_change(settings, api, transport, stored, given):
+    routes(api, [row(area=stored)])
+    others = other_writes(api)
+    args = {"cluster_id": 7, "ospf_id": OSPF_ID, "changes": {"area": given}}
+    out = (
+        await run(settings, transport, "ztb_update_ospf_config", args, elicitation=prompt())
+    ).structured_content
+    assert out["phase"] == "no_change" and not others.called
+
+
+async def test_update_ospf_config_other_area_keeps_the_callers_canonical_form(settings, api, transport):
+    routes(api, [row(area="0.0.0.0")])
+    args = {"cluster_id": 7, "ospf_id": OSPF_ID, "changes": {"area": "00.0.0.1"}, "dry_run": True}
+    result = await run(settings, transport, "ztb_update_ospf_config", args)
+    # a leading zero is not a valid dotted area (ipaddress refuses it)
+    assert result.is_error
+    args["changes"] = {"area": "1"}
+    out = (await run(settings, transport, "ztb_update_ospf_config", args)).structured_content
+    assert out["diff"] == [{"field": "area", "before": "0.0.0.0", "after": "1"}]
 
 
 @pytest.mark.parametrize(

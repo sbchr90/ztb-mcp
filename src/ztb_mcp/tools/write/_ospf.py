@@ -23,11 +23,17 @@ neighbours; the request shape matches the ZTB admin UI's OSPF drawer):
   preview, a diff, a plan_id or a result, and the read-back reports `authentication_preserved`.
   Authentication can't be set or changed here (no secrets as tool parameters).
 - There is no OSPF status endpoint, so the read-back can only show what is stored, not adjacencies.
-- Deleting is not offered: the cluster-wide OSPF DELETE removes every OSPF row of a cluster
-  (denylisted). Undo a create by disabling it (`enabled: false`) or in the admin UI.
+- Deleting is deliberately not offered. ZTB has a per-row delete (`DELETE /api/v3/Ospf/{id}`,
+  lab-verified; only the lab test's cleanup helper uses it) besides the cluster-wide one, which is
+  denylisted. A delete drops the routes OSPF learned at once and has no undo: the row, its stored key
+  included, can't be re-created through this server. Disabling (`enabled: false`) keeps everything
+  and can be reverted; removing a row is left to the admin UI.
+- ZTB answers 200 for OSPF writes it doesn't fully store, so plans set `ok_may_be_ignored`: a
+  read-back that shows the old values after a 200 is an error, not "accepted".
 No `from __future__ import annotations` (see _guard.py).
 """
 
+import dataclasses
 import hashlib
 import hmac
 import ipaddress
@@ -42,7 +48,7 @@ from .._common import api_get, cluster_index
 from ..networks import cluster_int, is_lan, site_networks
 from ..routing import _cluster_gateways, cluster_ospf_configs, shape_ospf_config
 from ._guard import Check, Plan, scope_checks, tenant_of
-from ._merge import Patch, UpdateContract, is_masked, merge_update
+from ._merge import Patch, UpdateContract, field_diff, is_masked, merge_update
 from ._support import constructed, readback
 
 OSPF_PATH = "/api/v3/Ospf/config"
@@ -50,6 +56,10 @@ OSPF_VERSION = 2
 DEFAULT_VRF = 0
 MAX_AREA = 4294967295
 KEY_PLACEHOLDER = "<stored OSPF key, sent back unchanged>"
+KEY_LOST = (
+    "ZTB did not keep this OSPF configuration's authentication key: OSPF authentication with its "
+    "neighbours fails until the key is entered again in the ZTB admin UI."
+)
 _INTERFACE_PATTERN = r"^[A-Za-z0-9_.:/-]{1,32}$"
 # A per-process key: the stored OSPF key is part of a plan's identity only as an HMAC with it, so a
 # changed key is drift, but the plan_id reveals nothing about the key (see routing.py, BGP).
@@ -175,6 +185,12 @@ def ospf_area(value: str) -> str:
         return str(ipaddress.IPv4Address(text))
     except ValueError as exc:
         raise ToolError(f"area {value!r} must be a number 0-{MAX_AREA} or dotted, e.g. 0.0.0.0") from exc
+
+
+def area_number(value: str) -> int:
+    """An area as the 32-bit number it stands for: "0", "0.0.0.0" and "00" are the same area."""
+    area = ospf_area(value)
+    return int(area) if area.isdigit() else int(ipaddress.IPv4Address(area))
 
 
 def valid_router_id(value: str) -> str:
@@ -434,14 +450,13 @@ async def plan_create_ospf(
 
     async def verify(ctx: Context, plan: Plan) -> Any:
         fresh = await cluster_ospf_configs(ctx, cluster_id)
-        found = [
-            r
-            for r in fresh
-            if str(r.get("id")) not in before_ids
-            and sorted(str(n) for n in stored_networks(r)) == wanted_networks
-        ]
-        if not found:
+        new_rows = [r for r in fresh if str(r.get("id")) not in before_ids]
+        found = [r for r in new_rows if sorted(str(n) for n in stored_networks(r)) == wanted_networks]
+        if not new_rows:
+            # Provably nothing stored: the cluster has no row it didn't have before.
             return readback("failed", read_back="the cluster's OSPF configurations")
+        if not found:
+            return readback("unknown", detail="a new OSPF configuration appeared with other networks")
         if len(found) > 1:
             return readback("unknown", detail=f"{len(found)} new OSPF configurations with these networks")
         new = found[0]
@@ -485,9 +500,11 @@ async def plan_create_ospf(
         warnings=tuple(warnings),
         verify=verify,
         verify_with={"tool": "ztb_get_routing_status", "arguments": {"cluster_id": cluster_id}},
+        ok_may_be_ignored=True,  # ZTB answers 200 for OSPF bodies it stores only in part
         recovery=(
-            "There is no OSPF delete tool: disable the configuration with ztb_update_ospf_config "
-            "(changes.enabled=false), or delete it in the ZTB admin UI.",
+            "There is no OSPF delete tool (deliberately: a delete can't be undone here): disable the "
+            "configuration with ztb_update_ospf_config (changes.enabled=false), or delete it in the "
+            "ZTB admin UI.",
         ),
     )
 
@@ -541,9 +558,32 @@ async def plan_update_ospf(
             "Use ztb_get_routing_status to find its id"
         )
     blockers = list(cluster.blockers)
+    warnings = ["the stored OSPF key and every field you don't change are sent back unchanged"]
+    if "area" in values:
+        # "0" and "0.0.0.0" are the same area: keep the stored spelling, so it is no change.
+        try:
+            same_area = area_number(str(row.get("area") or "")) == area_number(values["area"])
+        except ToolError:
+            same_area = False
+        if same_area:
+            values["area"] = row.get("area")
+    new_interfaces: dict[str, str] | None = None
     if names:
         blockers += _interface_blockers(cluster, names)
-        values["interface"] = {gid: ",".join(names) for gid in cluster.gateway_ids}
+        # The whole map is replaced: exactly the cluster's current gateways (a gateway that left the
+        # cluster loses its entry), not merged into the stored map.
+        new_interfaces = {gid: ",".join(names) for gid in cluster.gateway_ids}
+        values["interface"] = new_interfaces
+        stale = (
+            sorted(set(row.get("interface") or {}) - set(cluster.gateway_ids))
+            if isinstance(row.get("interface"), dict)
+            else []
+        )
+        if stale:
+            warnings.append(
+                f"{len(stale)} gateway(s) in the stored interface map are not in the cluster any more and "
+                "are dropped from it"
+            )
     if nets:
         blockers += _network_blockers(cluster, nets, [r for r in rows if r is not row])
     if _vrf(row) != DEFAULT_VRF:
@@ -553,9 +593,23 @@ async def plan_update_ospf(
     if row.get("site_id") not in (None, "", cluster.site_id) and cluster.site_id is not None:
         blockers.append("the configuration names another site than the cluster's")
     raw = {k: row[k] for k in OSPF_PUT_FIELDS if k in row}
+    if not raw.get("site_id"):
+        # Lab-verified: a PUT without site_id fails ("Site not found"). The cluster is the only one
+        # of its site (checked above), so its site is the configuration's.
+        if cluster.site_id:
+            raw["site_id"] = cluster.site_id
+            warnings.append("the configuration has no site stored: the request names the cluster's site")
+        else:
+            blockers.append("the configuration has no site stored, and the cluster's site is unknown")
     update = merge_update(raw, constructed(_OspfPut, values), OSPF_CONTRACT, clear=clear)
     blockers += list(update.blockers)
     body = dict(update.body)
+    diff = list(update.diff)
+    if new_interfaces is not None:
+        # merge_update merges nested objects; this map is replaced as a whole instead.
+        body["interface"] = new_interfaces
+        diff = [d for d in diff if d["field"] != "interface" and not d["field"].startswith("interface.")]
+        diff += field_diff("interface", raw.get("interface"), new_interfaces)
     blockers += _timer_blockers(body.get("hello_interval"), body.get("dead_interval"))
     key = row.get("authentication_password")
     if row.get("authentication_enabled") and not (isinstance(key, str) and key):
@@ -579,19 +633,26 @@ async def plan_update_ospf(
             return readback("unknown", detail="the OSPF configuration is no longer listed")
         preserved = now.get("authentication_password") == key
         evidence: dict[str, Any] = {"authentication_preserved": preserved}
-        if not preserved:
-            evidence["warning"] = "the OSPF key changed or was cleared: set it again in the ZTB admin UI"
         # Lab-verified: with authentication off, ZTB stores the PUT's authentication_type as null.
         fields = [k for k in COMPARED if body.get("authentication_enabled") or k != "authentication_type"]
         done = all(now.get(k) == body.get(k) for k in fields if k in body)
         before = all(now.get(k) == raw.get(k) for k in fields if k in raw)
-        if done and preserved:
-            return readback("verified", **evidence)
-        if before and not done and preserved:
-            return readback("failed", **evidence)
-        return readback("unknown", **evidence)
+        if preserved:
+            if done:
+                return readback("verified", **evidence)
+            if before:
+                return readback("failed", **evidence)  # every stored value is provably unchanged
+            return readback("unknown", **evidence)
+        # The key was cleared or changed. With the requested values stored the change is "partial"
+        # (not "verified": the plan's intended state includes the key it sent back).
+        if done:
+            result = readback("partial", persisted=True, **evidence)
+            message = "The requested changes were saved, but " + KEY_LOST[0].lower() + KEY_LOST[1:]
+        else:
+            result = readback("unknown", **evidence)
+            message = "The read-back doesn't show the requested values. Also, " + KEY_LOST
+        return dataclasses.replace(result, message=message)
 
-    warnings = ["the stored OSPF key and every field you don't change are sent back unchanged"]
     if values.get("enabled") is False and row.get("enabled"):
         warnings.append("OSPF adjacencies on these interfaces go down as soon as it is saved")
     return Plan(
@@ -611,13 +672,14 @@ async def plan_update_ospf(
         },
         targets=[ospf_id],
         tenant_ref=await tenant_of(ctx),
-        diff=update.diff,
+        diff=tuple(diff),
         blockers=tuple(blockers),
         checks=tuple(cluster.checks),
         warnings=tuple(warnings),
-        no_change=update.no_change,
+        no_change=not diff,
         show_body=False,
         safe_to_repeat=True,  # a full PUT of the row: sending it twice sets the same state
+        ok_may_be_ignored=True,  # ZTB answers 200 for OSPF bodies it stores only in part
         verify=verify,
         verify_with={"tool": "ztb_get_routing_status", "arguments": {"cluster_id": cluster_id}},
     )

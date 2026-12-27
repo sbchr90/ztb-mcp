@@ -1622,8 +1622,9 @@ def register(mcp: MCPServer, options: WriteOptions) -> None:
         immediately. Networks another OSPF configuration of the cluster already covers are refused,
         and so are WAN/HA networks, a router ID other than the one the cluster already uses, and sites
         with more than one cluster. No authentication key can be set here (only in the ZTB admin
-        UI), and there is no delete tool. Asks the user to confirm. Returns the new configuration's
-        id in created_ids; existing ones are listed by ztb_get_routing_status."""
+        UI), and there is deliberately no delete tool (disable it instead). Asks the user to
+        confirm. Returns the new configuration's id in created_ids; existing ones are listed by
+        ztb_get_routing_status."""
         return await execute(ctx, options, plan, answer, dry_run, expected_plan_id)
 
     @tool(mcp, TOOLS, destructive=True, idempotent=True)
@@ -1645,8 +1646,10 @@ def register(mcp: MCPServer, options: WriteOptions) -> None:
         expected_plan_id: ExpectedPlanId = None,
     ) -> WriteResult:
         """Change an OSPF configuration of a cluster: area, networks (the complete new list), LAN
-        interfaces, timers, cost, priority, bandwidth, MTU ignore, redistribution or enabled. Every
-        other field, including the stored authentication key, is sent back unchanged; the read-back
-        reports authentication_preserved. The router ID, VRF and authentication can't be changed
-        here. Asks the user to confirm. IDs from ztb_get_routing_status."""
+        interfaces (set on every current gateway of the cluster), timers, cost, priority, bandwidth,
+        MTU ignore, redistribution or enabled. Every other field, including the stored
+        authentication key, is sent back unchanged; the read-back reports authentication_preserved,
+        and phase partial with a message if ZTB dropped the key. The router ID, VRF and
+        authentication can't be changed here. Asks the user to confirm. IDs from
+        ztb_get_routing_status."""
         return await execute(ctx, options, plan, answer, dry_run, expected_plan_id)
