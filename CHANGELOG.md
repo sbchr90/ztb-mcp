@@ -7,6 +7,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-27
+
 ### Added
 - Write tools `ztb_create_ospf_config` and `ztb_update_ospf_config` in the `routing` group: add an OSPF configuration (area, networks, LAN interfaces, timers, cost, redistribution) to a cluster and change it. Networks must lie inside the cluster's LAN networks, WAN/HA networks and overlaps are refused, the cluster keeps one router ID, and updates keep the stored OSPF key and check it survived (phase `partial` with a message to re-enter it if ZTB dropped it). Changing `interfaces` sets them on exactly the cluster's current gateways. No key can be set, and there is deliberately no delete tool (use `enabled: false`).
 - `ztb_get_routing_status` shows `authentication_configured` for each OSPF configuration (the key itself is never returned).
@@ -149,7 +151,8 @@ First release.
 - `ztb-mcp --version`. The version is read from `pyproject.toml`.
 - MIT license.
 
-[Unreleased]: https://github.com/sbchr90/ztb-mcp/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/sbchr90/ztb-mcp/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/sbchr90/ztb-mcp/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/sbchr90/ztb-mcp/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/sbchr90/ztb-mcp/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/sbchr90/ztb-mcp/compare/v0.4.0...v0.5.0
