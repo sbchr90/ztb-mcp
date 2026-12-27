@@ -13,6 +13,7 @@ import pytest
 from mcp import Client
 from mcp.server.elicitation import AcceptedElicitation
 from mcp.server.mcpserver import Context
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.mcpserver.resolve import Resolve
 from mcp.types import ElicitResult
 
@@ -338,6 +339,41 @@ async def test_put_with_lost_response_reads_back_once_and_never_resends(settings
     assert write.call_count == 1 and read.call_count == 1
     assert out["status"] == "applied" and out["phase"] == "verified"
     assert out["evidence"] == {"name": "new"}
+
+
+@pytest.mark.parametrize("ignorable", [True, False])
+async def test_ok_reply_with_unchanged_state(settings, api, ignorable):
+    """A 200 whose read-back shows nothing stored is an error only for plans that say ZTB may
+    ignore the request; otherwise it stays "accepted" (an asynchronous effect may still come)."""
+    write = api.put("/api/v2/thing/1").respond(json={"statusCode": 200})
+
+    async def verify(ctx, plan):
+        return Verification("failed", {"name": "old"})
+
+    async with ZTBClient(settings) as client:
+        plan = put_plan(await tenant(client), verify=verify, ok_may_be_ignored=ignorable)
+        if ignorable:
+            with pytest.raises(
+                ToolError, match="answered OK, but a fresh read shows the change was not applied"
+            ):
+                await execute(fake_ctx(client), OPTIONS, plan, NO_PROMPT, False)
+        else:
+            out = await execute(fake_ctx(client), OPTIONS, plan, NO_PROMPT, False)
+            assert out["status"] == "applied" and out["phase"] == "accepted"
+    assert write.call_count == 1  # never resent
+
+
+async def test_read_back_message_reaches_the_result(settings, api):
+    api.put("/api/v2/thing/1").respond(json={"statusCode": 200})
+
+    async def verify(ctx, plan):
+        return Verification("verified", {"name": "new"}, message="the stored key was cleared")
+
+    async with ZTBClient(settings) as client:
+        out = await execute(
+            fake_ctx(client), OPTIONS, put_plan(await tenant(client), verify=verify), NO_PROMPT, False
+        )
+    assert out["phase"] == "verified" and out["message"] == "the stored key was cleared"
 
 
 @pytest.mark.parametrize(
@@ -788,7 +824,6 @@ async def test_dot_segment_cannot_reach_a_mass_delete(settings, api):
 
 @pytest.mark.parametrize("value", [".", "..", "..."])
 def test_seg_rejects_dot_segments(value):
-    from mcp.server.mcpserver.exceptions import ToolError
 
     from ztb_mcp.tools._common import seg
 

@@ -27,6 +27,8 @@ What `execute()` does, in order (every stop before step 5 sends nothing):
 5. sends the request (or the plan's steps) through `ZTBClient.write()`, retried only if the plan
    says it is `safe_to_repeat`. A lost response (timeout, 5xx) is never resent: the plan's
    `verify` reads the target back and reports `verified`, `failed` (nothing applied) or `unknown`.
+   The read-back also runs after a normal reply. For endpoints that answer 200 and silently ignore
+   values (`Plan.ok_may_be_ignored`), a `failed` read-back then raises a ToolError (phase `failed`).
 
 Every terminal phase emits one JSON audit event on the `ztb_mcp.audit` logger (no bodies).
 Phases map onto the stable `status`: preview/blocked/no_change on a dry run -> "dry_run";
@@ -190,6 +192,9 @@ class Verification:
     evidence: Any = None
     results: list[dict[str, Any]] | None = None
     created_ids: list[Any] | None = None  # IDs of objects a create made, found by the read-back
+    # Something the user must know although the write went through (e.g. a stored key was cleared).
+    # Server-written text only, never API content.
+    message: str | None = None
 
 
 @dataclass(frozen=True)
@@ -220,6 +225,10 @@ class Plan:
     checks: tuple[Check, ...] = ()
     recovery: tuple[str, ...] = ()  # how to undo or repair, for the user
     safe_to_repeat: bool = False  # sending it twice has the same effect: transient errors may retry
+    # The endpoint may answer 200 and store nothing (ZTB ignores some values silently): a `failed`
+    # read-back after a 2xx is then an error, not "accepted". Only for read-backs of stored values
+    # that change at once, never for asynchronous effects (a switchover, an upgrade).
+    ok_may_be_ignored: bool = False
     verify: Callable[[Context, "Plan"], Awaitable[Verification]] | None = None  # read-back
     verify_with: dict[str, Any] | None = None  # {tool, arguments}: a read tool that re-checks later
     steps: tuple[Step, ...] = ()  # multi-step plans: sent in order instead of method/path/body
@@ -819,6 +828,15 @@ async def _send_one(ctx: Context, plan: Plan, operation_id: str) -> WriteResult:
     phase = "accepted"
     if verification is not None and verification.phase in ("verified", "partial"):
         phase = verification.phase
+    if plan.ok_may_be_ignored and verification is not None and verification.phase == "failed":
+        # ZTB answered OK but a fresh read shows nothing changed (it ignores some values silently).
+        _audit(plan, "failed", operation_id, reason="not_applied_after_ok")
+        evidence = json.dumps(verification.evidence or {}, default=str, sort_keys=True)[:500]
+        raise ToolError(
+            f"ZTB answered OK, but a fresh read shows the change was not applied (phase failed, "
+            f"operation {operation_id}; evidence {evidence}). ZTB ignores some values without an error. "
+            f"{_verify_hint(plan).capitalize()} before trying again."
+        )
     _audit(plan, phase, operation_id)
     out = _result(
         plan,
@@ -829,6 +847,7 @@ async def _send_one(ctx: Context, plan: Plan, operation_id: str) -> WriteResult:
         results=verification.results if verification else None,
         evidence=verification.evidence if verification else None,
         created_ids=verification.created_ids if verification else None,
+        message=verification.message if verification else None,
     )
     if body is not None and plan.show_body:
         out["request"]["body"] = redact(body)  # what was actually sent

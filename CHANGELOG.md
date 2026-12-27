@@ -13,6 +13,9 @@ All notable changes to this project are documented here. The format follows
 - Write group `devices`: `ztb_update_device_attributes` corrects a device's manufacturer, model, category, type, operating system or domain, and `ztb_tag_devices` / `ztb_untag_devices` add or remove user tags on up to 100 devices. Each asks for confirmation and names the dynamic device groups (and their policies) the change can affect. Attributes can't be cleared, and derived `name:value` tags can't be edited as tags.
 - Write tool `ztb_update_gateway_interface` (group `configuration`): set a LAN interface's admin state (up/down) or MTU. WAN, HA, management and bond-member interfaces are refused, and so is taking down an interface that carries a network (VLAN); a lower MTU on such an interface is a warning in the confirmation. Deleting gateway interfaces and replacing a gateway's interface list are now on the write denylist.
 
+### Changed
+- Write tools whose ZTB endpoint can answer OK while storing nothing (LAN interfaces, OSPF, device tags and attributes) now fail with an error when the read-back shows the change wasn't applied, instead of reporting `applied` with phase `accepted`.
+
 ### Security
 - The write denylist also refuses device quarantine and enforcement requests (`PATCH /api/v3/device`, `PATCH /api/v2/devices/{id}`), bulk device and device-attribute deletes, and the asset CSV import.
 
