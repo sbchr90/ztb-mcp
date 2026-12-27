@@ -508,6 +508,12 @@ async def test_scope_checks(settings, api):
         ("POST", "/api/v2/Network/state-transition/cancel/net-1"),
         ("DELETE", "/api/v3/Ospf/config/7"),
         ("POST", "/api/v3/access/importexport/upload/staticroutes"),
+        ("DELETE", "/api/v3/device"),
+        ("PATCH", "/api/v3/device"),
+        ("PATCH", "/api/v2/devices/11111111-1111-1111-1111-111111111111"),
+        ("DELETE", "/api/v2/device-attributes"),
+        ("POST", "/api/v3/device/upload/assets-csv"),
+        ("POST", "/api/v3/device/validate/assets-csv"),
     ],
 )
 def test_denylisted_requests(method, path):
@@ -545,6 +551,8 @@ def test_denylisted_requests(method, path):
         ("POST", "/api/v2/cluster/upgrade"),
         ("POST", "/api/v2/cluster/initiateSwitchover"),
         ("POST", "/api/v3/Gateway/trigger-speed-test"),
+        ("POST", "/api/v3/device/details/11111111-1111-1111-1111-111111111111"),
+        ("PUT", "/api/v2/devices/tags"),
     ],
 )
 def test_allowed_requests(method, path):

@@ -8,7 +8,10 @@ Kept outside `tools/write/` so the static test that scans write modules for forb
 - Machine-to-machine endpoints the gateways or other services call, never an admin.
 - Operations with undocumented or unrecoverable semantics: per-gateway upgrades (they need HA
   sequencing), image download/stage/activate, version restore, fail-open, network enforcement and
-  isolation state transitions, cluster-wide OSPF delete, and CSV imports.
+  isolation state transitions, cluster-wide OSPF delete, and CSV imports (including the device
+  asset CSV).
+- Device requests that quarantine, change enforcement or delete: the bulk device PATCH (its body
+  carries `is_quarantined` and `protection`), the per-device status PATCH, and bulk deletes.
 """
 
 from __future__ import annotations
@@ -25,7 +28,7 @@ _ANY_METHOD = re.compile(
     r"|/cluster/ipsec-status|execute-cmd|troubleshoot/publish|bulk-update-tenants-releases"
     r"|/gwimages/|reset-kibana-credentials|/nsg/secrets|devices/bulk-update|isp-speed-test|cmd-response"
     r"|/api/v2/cluster/restore|/api/v2/cluster/download|/api/v2/Gateway/upgrade|sw_image_update"
-    r"|initiateFailOpen|/Network/state-transition/|/importexport/upload/",
+    r"|initiateFailOpen|/Network/state-transition/|/importexport/upload/|assets-csv",
     re.IGNORECASE,
 )
 # (method, path pattern): the same path may be fine with another method or with an ID.
@@ -46,6 +49,10 @@ _BY_METHOD: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
         ("DELETE", r"^/api/v3/Bgp/[^/]+/?$"),  # deprecated peer delete (HTTP 500); use Bgp/config
         ("PATCH", r"^/api/v2/Network/enforcement"),  # turns enforcement off or on for networks
         ("DELETE", r"^/api/v3/Ospf/config/"),  # every OSPF setting of a cluster
+        ("DELETE", r"^/api/v3/device/?$"),  # bulk device delete
+        ("PATCH", r"^/api/v3/device/?$"),  # bulk attributes, carries quarantine and protection
+        ("PATCH", r"^/api/v2/devices/[^/]+/?$"),  # device enforcement status (Airgapped) and assignment
+        ("DELETE", r"^/api/v2/device-attributes/?$"),  # every device's discovered attributes
     )
 )
 # Writes addressed by name: names aren't unique identifiers (ZTB answers them inconsistently), so

@@ -4,7 +4,7 @@
 
 A [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server for the **Zscaler Zero Trust Branch (ZTB)** API, read-only by default. It lets AI assistants such as Claude Code and Codex answer questions about a ZTB tenant: sites, gateways, networks (VLANs), HA and routing state, static routes and BGP peers, tunnels, telemetry, alarms, devices, segmentation policies, upgrade readiness and Policy Recommender output.
 
-> **Status:** read-only by default. Started without flags, no tool can change your ZTB configuration. Opt-in [write tools](#write-tools-opt-in) for triage (alarms, compromised devices, Policy Recommender decisions), groups, segmentation policies, configuration (NTP, site and network DNS, DHCP, WAN link monitoring), routing (static routes, BGP peers, OSPF, networks/VLANs), diagnostics (ISP speed test) and recovery (HA switchover), plus EXPERIMENTAL cluster upgrades, can be enabled per group or per tool, and impactful changes ask you to confirm.
+> **Status:** read-only by default. Started without flags, no tool can change your ZTB configuration. Opt-in [write tools](#write-tools-opt-in) for triage (alarms, compromised devices, Policy Recommender decisions), groups, segmentation policies, configuration (NTP, site and network DNS, DHCP, WAN link monitoring), routing (static routes, BGP peers, OSPF, networks/VLANs), diagnostics (ISP speed test), recovery (HA switchover) and devices (attributes and tags), plus EXPERIMENTAL cluster upgrades, can be enabled per group or per tool, and impactful changes ask you to confirm.
 
 ## What you can ask
 
@@ -249,6 +249,7 @@ Write tools are **off by default** and invisible to the agent until you enable t
 uv run ztb-mcp --enable-write-tools triage
 uv run ztb-mcp --enable-write-tools triage,groups,policies
 uv run ztb-mcp --enable-write-tools routing,diagnostics
+uv run ztb-mcp --enable-write-tools devices
 uv run ztb-mcp --enable-write-tools ztb_acknowledge_alarms,ztb_snooze_policy_recommendations
 ```
 
@@ -290,10 +291,15 @@ uv run ztb-mcp --enable-write-tools ztb_acknowledge_alarms,ztb_snooze_policy_rec
 | `upgrades` | `ztb_start_cluster_upgrade` | **EXPERIMENTAL**, never tested live: start ZTB's upgrade of a whole cluster to a release, only if every readiness check passes | yes |
 | `recovery` | `ztb_switchover_ha` | Swap master and backup of a healthy 2-member HA cluster, then wait up to about 50 s for the new roles | yes |
 | `diagnostics` | `ztb_run_speed_test` | Run an ISP speed test on a WAN interface (saturates the link; ZTB allows 4 per day per interface) | yes |
+| `devices` | `ztb_update_device_attributes` | Correct a device's manufacturer, model, category, type, operating system or domain (no clearing); lists the device groups and policies it can affect | yes |
+| | `ztb_tag_devices` | Add user tags to up to 100 devices; lists the tag-matching device groups and their policies | yes |
+| | `ztb_untag_devices` | Remove user tags from up to 100 devices | yes |
 
 Group and policy tools only touch objects you own: user groups of type network, MAC or L4 port, and site user policies that aren't part of a policy module, a template, the Policy Recommender or a shadow policy. Everything else is refused with a blocker. Policy tools take an explicit `"any"` for a wildcard group (source and destination have no default; there it means ZTB's built-in `System-Allow-All-Group`, as in ZTB's own policies), refuse an exact duplicate of an existing rule, and add two labelled extras to the preview: a **prediction (local)** of rules the new one would shadow or be shadowed by (groups compared by ID, not by members), and ZTB's own **server validation** (`policychecker`) of the site as it is now. Cluster-level DNS isn't offered: ZTB changes it only through the full cluster update, which also carries HA switchover and upgrade settings. Two more things are deliberately missing: adding a rule to an existing policy (ZTB evaluates each extra rule in its own slot of the site's order, so it can land ahead of other policies; create another policy instead) and DHCP reservations (ZTB can add them but not remove them, and doesn't read them back).
 
 Routing tools: BGP peers created here get a deterministic `bgp_id`; peers with an empty `bgp_id` (created elsewhere) can't be changed or deleted through the API and are refused. BGP create and update are refused on a site with more than one cluster, because ZTB's BGP request names the site, not the cluster. A BGP password is never a tool parameter; an update sends the stored one back server-side, never shows it, and reports `authentication_preserved`. Networks: a zone must already be used by a LAN network of the site, both for new networks and for zone changes, because ZTB stores any zone name unchecked. A range can only be widened (`prefix_length`): ZTB refuses to move a network address or narrow a range, so a widened range can only be undone by deleting and re-creating the network, and ZTB keeps the DHCP range as it was. Overlaps with the site's other networks are checked locally. The VLAN ID can't be changed. OSPF: a cluster can have several OSPF configurations, each with its own area, networks and interfaces; networks must lie inside a LAN network of the cluster and not overlap WAN/HA networks or another configuration, and ZTB's single router ID per VRF is enforced. Create and update are refused on sites with more than one cluster (ZTB's request names the site). The OSPF key is never a tool parameter; an update sends the stored one back server-side and reports `authentication_preserved`. There is no OSPF delete tool (ZTB's cluster-wide delete is denylisted): disable a configuration with `enabled: false`, or delete it in the admin UI. The `upgrades` and `recovery` tools are **EXPERIMENTAL**: ZTB has no status, cancel or rollback API for them, so a started upgrade reports phase `accepted` and progress comes from `ztb_get_upgrade_status`, and a switchover is `verified` only if the roles have already swapped.
+
+Device tools: tags are free text that ZTB stores trimmed and lowercased (no commas). A device's user tags are replaced as a whole, so the tools read every device first and send its full list. `name:value` tags such as `category:computers` are derived by ZTB from the device's attributes and change with them; they can't be set or removed as tags. Dynamic device groups select devices by tag or attribute, so the preview names the groups a change can move a device into or out of, and the policies that use them; when ZTB recomputes membership isn't visible through the API. Attributes can only be set, never cleared: ZTB ignores an empty value and keeps the old derived tag, so an attribute that was empty can't be emptied again. Quarantine, protection (enforcement), IP assignment, device delete and the asset CSV import are not offered.
 
 Not offered: configuration history (ZTB's only source, the MSSP policy dashboard, answers HTTP 403 for API keys), per-gateway upgrades (they need HA sequencing a single request can't express), image download, staging or activation, version restore, cancelling an upgrade, fail-open, and network enforcement or isolation state changes.
 
@@ -426,7 +432,7 @@ src/ztb_mcp/
                 shared helpers
   denylist.py   requests no write tool may ever send (mass, settings, machine-to-machine)
   tools/write/  opt-in write tools (triage, groups, policies, configuration, routing, upgrades,
-                recovery, diagnostics); _guard.py:
+                recovery, diagnostics, devices); _guard.py:
                 gating, confirmation, plan IDs, blockers, dry run, read-back, audit;
                 _merge.py: read-modify-write updates; _support.py: shared validators
 tests/          respx-mocked tests per tool area and write group, plus test_live.py and
@@ -445,7 +451,7 @@ To add a tool:
 
 ## Roadmap
 
-- More write tools, using the same opt-in and confirmation model, once their contracts are verified live: templates, policy-module site assignment, device attributes and tags. Gateway-level upgrades and a configuration history wait for ZTB API support.
+- More write tools, using the same opt-in and confirmation model, once their contracts are verified live: templates, policy-module site assignment. Gateway-level upgrades and a configuration history wait for ZTB API support.
 - Live verification of the EXPERIMENTAL cluster upgrade tool.
 - MCP authorization (OAuth) for the HTTP transport. (A local Docker image and `uvx` installs from a release tag are done: see [Run with Docker](#run-with-docker) and [Install with uvx](#install-with-uvx).)
 

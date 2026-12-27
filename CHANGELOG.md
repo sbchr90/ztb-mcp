@@ -10,6 +10,10 @@ All notable changes to this project are documented here. The format follows
 ### Added
 - Write tools `ztb_create_ospf_config` and `ztb_update_ospf_config` in the `routing` group: add an OSPF configuration (area, networks, LAN interfaces, timers, cost, redistribution) to a cluster and change it. Networks must lie inside the cluster's LAN networks, WAN/HA networks and overlaps are refused, the cluster keeps one router ID, and updates keep the stored OSPF key and check it survived. No key can be set, and there is no delete tool.
 - `ztb_get_routing_status` shows `authentication_configured` for each OSPF configuration (the key itself is never returned).
+- Write group `devices`: `ztb_update_device_attributes` corrects a device's manufacturer, model, category, type, operating system or domain, and `ztb_tag_devices` / `ztb_untag_devices` add or remove user tags on up to 100 devices. Each asks for confirmation and names the dynamic device groups (and their policies) the change can affect. Attributes can't be cleared, and derived `name:value` tags can't be edited as tags.
+
+### Security
+- The write denylist also refuses device quarantine and enforcement requests (`PATCH /api/v3/device`, `PATCH /api/v2/devices/{id}`), bulk device and device-attribute deletes, and the asset CSV import.
 
 ## [0.7.0] - 2026-12-27
 

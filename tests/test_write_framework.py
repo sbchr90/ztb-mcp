@@ -471,6 +471,11 @@ FORBIDDEN_IN_WRITE_TOOLS = (
     "state-transition",
     "/Ospf/config/",
     "importexport",
+    # device quarantine, enforcement, bulk deletes and the asset CSV import (devices group)
+    "assets-csv",
+    '/api/v3/device"',
+    "/api/v2/devices/{",
+    '/api/v2/device-attributes"',
 )
 
 
