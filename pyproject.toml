@@ -20,6 +20,22 @@ ztb-mcp = "ztb_mcp.server:main"
 requires = ["uv_build>=0.14.0,<0.15.0"]
 build-backend = "uv_build"
 
+# What ships in the sdist and wheel: the ztb_mcp package plus pyproject.toml, README.md and LICENSE
+# (uv_build adds nothing else from the project root). uv_build does not read .gitignore, so local
+# material that must never ship is excluded explicitly as well; tests/test_packaging.py builds both
+# archives and checks them against an allowlist.
+[tool.uv.build-backend]
+module-name = "ztb_mcp"
+module-root = "src"
+source-exclude = [
+    "**/.env", "**/.env.*", "**/*.pem", "**/*.key", "**/*.crt", "**/*.p12", "**/*.pfx",
+    "**/swagger.json", "**/protocols", "**/certs", "**/.claude", "src/**/*.md",
+]
+wheel-exclude = [
+    "**/.env", "**/.env.*", "**/*.pem", "**/*.key", "**/*.crt", "**/*.p12", "**/*.pfx",
+    "**/swagger.json", "**/protocols", "**/certs", "**/.claude", "**/*.md",
+]
+
 [dependency-groups]
 dev = [
     "pytest>=9.2.0",

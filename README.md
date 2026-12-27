@@ -72,6 +72,23 @@ There are 47 read tools, all annotated `readOnlyHint`, plus opt-in [write tools]
 
 In policy rules, each group reference shows as `"<name> (id N)"` next to the typed ID (`src_group_id` and so on). A wildcard (ZTB stores it as ID 0) is listed in the rule's `any`; an ID no group was found for is listed in `unresolved`, and the response's `complete` is then `false`. ZTB rules have no enabled/disabled flag. Policies are listed in evaluation order: user policies first, then global, then system ones (verified against the sequence numbers ZTB keeps per site).
 
+## Prompts and resources
+
+Besides tools, the server offers MCP **prompts**: ready-made workflows you can start from your client (in Claude Code, type `/` and pick `mcp__ztb__...`). Each one walks the assistant through the read tools and asks for a structured report. They never run write tools; a change is only made if you ask for it, and impactful ones still ask you to confirm.
+
+| Prompt | Arguments | What it does |
+|---|---|---|
+| `ztb_triage_site` | `site_id` | Health report, alarms, tunnels, HA, routing and compromised devices for one site, findings most severe first |
+| `ztb_investigate_alarms` | `site_id`, `severity` (both optional) | Groups active alarms and looks for their likely causes in gateway metrics, tunnels, routing and devices |
+| `ztb_review_upgrade_readiness` | `cluster_id`, `target_version` (optional) | Readiness checks, HA, routing, tunnels and alarms before an upgrade, plus a configuration baseline to diff afterwards |
+| `ztb_explain_traffic_decision` | `site_id`, `src_ip`, `dst_ip`, `protocol`, `dst_port` | Which segmentation rule would decide the traffic and why, from `ztb_predict_policy_decision` |
+
+Arguments are validated (UUIDs, integers, IP addresses, fixed values), and a prompt's text contains only tool names and your validated arguments, never data from ZTB.
+
+**Resources** are reference texts the server owns; none of them reads your tenant:
+- `ztb://guide/write-safety`: how write tools are enabled, dry runs, `expected_plan_id` and confirmation, and which write tools this server has enabled.
+- `ztb://guide/tool-map`: for every ID parameter (`site_id`, `cluster_id`, `gateway_id`, ...), the tools that supply it and the registered tools that take it.
+
 ## Requirements
 
 - Python 3.12 or newer
@@ -79,6 +96,8 @@ In policy rules, each group reference shows as `"<name> (id N)"` next to the typ
 - A ZTB tenant and an API key, created in the ZTB admin portal
 
 ## Setup
+
+To run a released version without cloning, see [Install with uvx](#install-with-uvx). For development, or to run from a clone:
 
 ```sh
 git clone <this-repo> ztb-mcp
@@ -112,8 +131,9 @@ It prints only the tenant name, the token's lifetime and HTTP status codes, neve
 | `ZTB_VERIFY_TLS` | `true` | TLS certificate verification. Leave it on. |
 | `ZTB_CA_BUNDLE` | *(unset)* | PEM file of extra CAs to trust in addition to the default trust store, e.g. a Zscaler root CA inside Docker or CI |
 | `ZTB_MCP_HTTP_TOKEN` | *(unset)* | Bearer token for the streamable-http transport, which won't start without one (at least 32 characters). Not used on stdio. See [Transports](#transports) |
+| `ZTB_ENV_FILE` | *(unset)* | Path of the env file to read instead of `./.env` (same as `--env-file`) |
 
-The server reads `.env` from its working directory. The client commands below start it with `uv run --directory <repo>`, so `.env` is found wherever the client runs.
+The server reads `.env` from its working directory. The client commands below start it with `uv run --directory <repo>`, so `.env` is found wherever the client runs. To read another file, pass `--env-file /absolute/path` (or set `ZTB_ENV_FILE`); the server then fails at startup if that file is missing or unreadable, instead of falling back to `./.env`. Variables set in the process environment still take precedence over the file. The flag takes a path only: never pass the API key itself on the command line.
 
 **Behind Zscaler SSL inspection:** if your machine runs Zscaler Client Connector, TLS traffic is re-signed by a Zscaler root CA. The server uses the operating system's trust store (through [truststore](https://pypi.org/project/truststore/)), so this works on a managed Mac or PC without extra setup. Where that store lacks the CA, set `ZTB_CA_BUNDLE`.
 
@@ -142,6 +162,37 @@ args = ["run", "--directory", "/path/to/ztb-mcp", "ztb-mcp"]
 ```sh
 npx @modelcontextprotocol/inspector uv run --directory /path/to/ztb-mcp ztb-mcp
 ```
+
+### Install with uvx
+
+[`uvx`](https://docs.astral.sh/uv/guides/tools/) runs the server straight from a release tag, without a clone or a virtual environment to manage. Pin the tag, so an update is always your decision. Replace `vX.Y.Z` with the [latest release](https://github.com/sbchr90/ztb-mcp/releases); `--env-file` needs the first release that lists it in the [changelog](CHANGELOG.md).
+
+Under `uvx` the working directory is wherever the client starts the server, so keep the settings in a file of your own and point the server at it:
+
+```sh
+mkdir -p ~/.config/ztb-mcp
+curl -fsSL https://raw.githubusercontent.com/sbchr90/ztb-mcp/vX.Y.Z/.env.example -o ~/.config/ztb-mcp/ztb.env
+chmod 600 ~/.config/ztb-mcp/ztb.env    # then edit it: ZTB_API_URL and ZTB_API_KEY
+uvx --from git+https://github.com/sbchr90/ztb-mcp@vX.Y.Z ztb-mcp --version
+```
+
+**Claude Code** (use the absolute path; the config stores only the path, not the key)
+```sh
+claude mcp add ztb -- uvx --from git+https://github.com/sbchr90/ztb-mcp@vX.Y.Z \
+  ztb-mcp --env-file /Users/you/.config/ztb-mcp/ztb.env
+```
+
+**Codex** (`~/.codex/config.toml`)
+```toml
+[mcp_servers.ztb]
+command = "uvx"
+args = [
+  "--from", "git+https://github.com/sbchr90/ztb-mcp@vX.Y.Z",
+  "ztb-mcp", "--env-file", "/Users/you/.config/ztb-mcp/ztb.env",
+]
+```
+
+Other flags such as `--enable-write-tools` go after `ztb-mcp` in the same way. The package contains only the `ztb_mcp` code, README, LICENSE and `pyproject.toml`; `tests/test_packaging.py` checks this on every build.
 
 ### Transports
 
@@ -344,7 +395,7 @@ Notes:
 - **Redaction:** tokens, keys, passwords (including BGP passwords, which ZTB returns in plaintext), PSKs, activation links, WireGuard keys and software image download URLs are removed from every response before it reaches the model, including the tokens ZTB echoes back in its responses.
 - **Excluded endpoints:** login, API-key, terminal-session and certificate-download endpoints are deliberately not exposed as tools.
 - **Input validation:** IDs are checked before they are placed in a request URL, so a crafted ID can't redirect a request to another endpoint.
-- **Secrets stay local:** the API key lives only in the git-ignored `.env` and is never logged.
+- **Secrets stay local:** the API key lives only in the git-ignored `.env` (or the file you name with `--env-file`) and is never logged. Client configs hold only that file's path.
 - **HTTP transport:** loopback only, a required bearer token (compared in constant time, never logged) and Host/Origin checks against DNS rebinding; see [Transports](#transports).
 
 ## Development
@@ -363,7 +414,9 @@ Layout:
 ```
 src/ztb_mcp/
   server.py     builds the MCP server, CLI and transports
-  config.py     settings from environment variables / .env
+  config.py     settings from environment variables / .env (or --env-file)
+  prompts.py    MCP prompts: read-only workflows built from validated arguments
+  resources.py  MCP resources: server-owned guides (write safety, which tool supplies which ID)
   client.py     ZTB API client: login, token refresh, retries, TLS, errors
   shaping.py    redaction, field trimming and the common list format
   tools/        one module per area (connection, sites, gateways, networks, routing, upgrades,
@@ -392,8 +445,7 @@ To add a tool:
 
 - More write tools, using the same opt-in and confirmation model, once their contracts are verified live: OSPF, templates, policy-module site assignment, device attributes and tags. Gateway-level upgrades and a configuration history wait for ZTB API support.
 - Live verification of the EXPERIMENTAL cluster upgrade tool.
-- MCP prompts and resources.
-- MCP authorization (OAuth) for the HTTP transport, and `uvx` packaging. (A local Docker image is done: see [Run with Docker](#run-with-docker).)
+- MCP authorization (OAuth) for the HTTP transport. (A local Docker image and `uvx` installs from a release tag are done: see [Run with Docker](#run-with-docker) and [Install with uvx](#install-with-uvx).)
 
 ## Contributing
 

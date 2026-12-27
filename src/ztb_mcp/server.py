@@ -13,9 +13,9 @@ import httpx
 from mcp.server.mcpserver import MCPServer
 from pydantic import ValidationError
 
-from . import __version__
+from . import __version__, prompts, resources
 from .client import ZTBClient
-from .config import Settings
+from .config import ENV_FILE_VAR, ConfigFileError, Settings, env_file_path, load_settings
 from .http_auth import LOOPBACK_HOSTS, HttpConfigError, HttpSecurity, http_security
 from .tools import register_all
 from .tools._common import AppContext
@@ -27,7 +27,8 @@ Tools for the Zscaler Zero Trust Branch (ZTB) API.
 Entity model: a site contains one or more clusters; a cluster contains gateways (appliances).
 Devices, groups and policies are scoped to a site, so look up the site ID first (ztb_list_sites)
 when a question names a site. List tools return a trimmed summary; use the matching get tool
-for full detail. Secrets and tokens are removed from all results."""
+for full detail. Secrets and tokens are removed from all results. The resource ztb://guide/tool-map
+says which tool supplies which ID."""
 
 READ_ONLY_NOTE = "\nAll tools are read-only: this server cannot change anything in ZTB."
 
@@ -67,6 +68,8 @@ def build_server(
     logging.getLogger("httpx").setLevel(logging.WARNING)  # it logs every request URL at INFO
     register_all(mcp)
     register_write(mcp, write_tools, write_confirmation)
+    prompts.register(mcp)
+    resources.register(mcp)
     return mcp
 
 
@@ -112,6 +115,13 @@ def main() -> None:
         help="elicit (default): impactful writes ask the user via an MCP confirmation prompt and fail "
         "if the client can't show one. client: rely on the MCP client's own tool approval instead",
     )
+    parser.add_argument(
+        "--env-file",
+        metavar="PATH",
+        help="read settings from this env file instead of .env in the working directory "
+        f"(default: ${ENV_FILE_VAR}, else ./.env). Use an absolute path when a client such as uvx "
+        "starts the server in another directory. Never pass the API key itself on the command line",
+    )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     args = parser.parse_args()
     try:
@@ -126,10 +136,17 @@ def main() -> None:
     configure_audit_logging()
 
     try:
-        settings = Settings()
+        settings = load_settings(args.env_file)
+    except ConfigFileError as exc:
+        sys.exit(f"ztb-mcp: {exc}")
     except ValidationError as exc:
+        # Only the setting names, never their values (pydantic's message would echo the input).
         missing = ", ".join("ZTB_" + str(e["loc"][0]).upper() for e in exc.errors())
-        sys.exit(f"ztb-mcp: invalid or missing configuration: {missing}. See .env.example.")
+        path, explicit = env_file_path(args.env_file)
+        source = f"env file {path}" if explicit else "the environment or ./.env"
+        sys.exit(
+            f"ztb-mcp: invalid or missing configuration: {missing} (read from {source}). See .env.example."
+        )
 
     http = None
     if args.transport == "streamable-http":

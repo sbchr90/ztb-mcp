@@ -17,6 +17,9 @@ ZTB_LAB_SITE_ID=<uuid> uv run pytest -m live_write -s   # tests/test_live_writes
 uv run ruff format . && uv run ruff check --fix .   # format BEFORE check: line length is 110
 uv run ztb-mcp                             # run the server on stdio
 uv run ztb-mcp --version                   # version comes from pyproject.toml only
+uv run ztb-mcp --env-file ~/.config/ztb-mcp/ztb.env   # or ZTB_ENV_FILE; default ./.env. A path only, never a key
+uvx --from git+https://github.com/sbchr90/ztb-mcp@vX.Y.Z ztb-mcp --version   # pinned install, no clone
+uv build -o /tmp/dist && tar tzf /tmp/dist/*.tar.gz   # tests/test_packaging.py checks the archives' allowlist
 uv run ztb-mcp --enable-write-tools triage # opt-in write tools: group or tool names, comma-separated (no "all")
 uv run ztb-mcp --transport streamable-http --port 8000   # loopback only; needs ZTB_MCP_HTTP_TOKEN in .env
 uv run python scripts/check_auth.py        # live login + header probe (prints no secrets)
@@ -27,7 +30,7 @@ docker build -t ztb-mcp:test --secret id=zscaler_ca,src=certs/zscaler-root-ca.pe
 uv run pytest -m docker                    # tests/test_docker.py: tools over stdio from ztb-mcp:test, non-root, no local files
 ```
 
-Config comes from `.env` (see `.env.example`): `ZTB_API_URL`, `ZTB_API_KEY`, optional `ZTB_TIMEOUT`, `ZTB_VERIFY_TLS`, `ZTB_CA_BUNDLE`. `swagger.json` (the ZTB spec, 812 operations) is git-ignored and local only, so `find_endpoint.py` needs a local copy.
+Config comes from `.env` (see `.env.example`): `ZTB_API_URL`, `ZTB_API_KEY`, optional `ZTB_TIMEOUT`, `ZTB_VERIFY_TLS`, `ZTB_CA_BUNDLE`. `config.load_settings()` picks the file: `--env-file`, else `ZTB_ENV_FILE`, else `./.env` (optional). A named file that is missing or unreadable is a `ConfigFileError` (path only in the message), never a silent fallback. `swagger.json` (the ZTB spec, 812 operations) is git-ignored and local only, so `find_endpoint.py` needs a local copy.
 
 ## Security rules (non-negotiable)
 
@@ -93,6 +96,8 @@ Config comes from `.env` (see `.env.example`): `ZTB_API_URL`, `ZTB_API_KEY`, opt
   - `TransportSecuritySettings` allows only Host `127.0.0.1:<port>`/`localhost:<port>` (else 421) and the same two `http://` Origins (else 403). Don't widen it with `:*` port wildcards, which the SDK's default uses.
   - Client docs register the token by env-var reference only (`${ZTB_MCP_HTTP_TOKEN}` in `.mcp.json` headers, Codex `bearer_token_env_var`), never as a literal header.
 - **Docker:** the image is stdio-only. No `EXPOSE`, never run it with `-p` or the HTTP transport. `.dockerignore` is an allowlist: don't turn it into a denylist, because `.env`, `swagger.json`, `protocols/` and `certs/` must never reach the build context. CA certificates enter the build only as a BuildKit secret (`--secret id=zscaler_ca`), never via `COPY` or `ARG`.
+- **Packaging:** uv_build packs the whole `src/ztb_mcp/` directory and ignores `.gitignore`. `[tool.uv.build-backend]` `source-exclude`/`wheel-exclude` drop secrets and internal material, and `tests/test_packaging.py` builds both archives (with decoys planted) against an allowlist: `*.py` under the package, plus `pyproject.toml`, README, LICENSE and metadata. A new non-Python package file needs that allowlist extended on purpose.
+- **Prompts and resources** (`prompts.py`, `resources.py`) never call the ZTB API. Prompt text is built from tool names and the user's arguments after strict validation (`MCPError(INVALID_PARAMS)` with a message that doesn't echo the value), never from API data, and never tells the LLM to run a write tool unprompted. Resources are static, server-owned text (the tool map is generated from registered tool names and input schemas). Don't expose tenant data as resources or resource templates: they have no annotations and no confirmation; reads stay tools. A new ID parameter needs an entry in `resources.ID_SOURCES` (or `CHOSEN`), which `test_every_id_source_is_a_registered_read_tool` enforces.
 - **Dependencies:** add them only with `uv add` and commit `uv.lock`. Prefer well-known packages and review what a new dependency pulls in.
 
 ## MCP SDK is 2.x, not 1.x
@@ -121,7 +126,7 @@ Write flow (`tools/write/`, see the `_guard.py` docstring for the full order of 
 - Resolvers work on both protocol generations: a mid-call `elicitation/create`, or an input-required round trip on 2026-07-28+.
 - Write modules must not use `from __future__ import annotations`, because the SDK reads the hidden parameters with `get_type_hints` and can't resolve closure names in strings. `test_enabling_a_group_registers_exactly_its_tools` checks that `plan`/`answer` never appear in the input schema.
 
-- **`server.build_server(settings, http_transport=None)`** creates the `MCPServer`. Its lifespan opens one `ZTBClient` and yields `AppContext(client=...)`, which every tool shares. `http_transport` is the test seam: tests pass the respx-mocked transport (`tests/conftest.py` fixtures `settings`, `api`, `transport`; the `api` fixture pre-wires the login route as `api["login"]`).
+- **`server.build_server(settings, http_transport=None)`** creates the `MCPServer` and registers tools, then prompts and resources. Its lifespan opens one `ZTBClient` and yields `AppContext(client=...)`, which every tool shares. `http_transport` is the test seam: tests pass the respx-mocked transport (`tests/conftest.py` fixtures `settings`, `api`, `transport`; the `api` fixture pre-wires the login route as `api["login"]`).
 - **`tools/`** has one module per ZTB area (connection, sites, gateways, networks, routing, upgrades, health, telemetry, alarms, devices, policies, recommendations), each with `register(mcp)` and listed in `tools/__init__.py: MODULES`. Tools are closures defined inside `register()`. They take `ctx: Context`, describe parameters with `Annotated[..., Field(description=...)]` and use `annotations=READ_ONLY`. The docstring is the tool description the LLM reads, so write it for tool selection, including which other tool supplies the IDs it needs.
 - **`tools/_common.py`** holds what tools reuse instead of re-implementing:
   - Parameter types: `SiteId`, `OptSiteId`, `GatewayId`, `ClusterId`, `Page`, `Limit`, `UUID_PATTERN`. These validate input as well as describe it.

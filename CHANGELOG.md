@@ -7,6 +7,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- MCP prompts `ztb_triage_site`, `ztb_investigate_alarms`, `ztb_review_upgrade_readiness` and `ztb_explain_traffic_decision`: read-only workflows that guide the assistant through the read tools. Their arguments are validated, and their text holds only tool names and your arguments, never ZTB data.
+- MCP resources `ztb://guide/write-safety` (dry runs, `expected_plan_id`, confirmation, and which write tools are enabled) and `ztb://guide/tool-map` (which tool supplies each ID parameter, generated from the registered tools).
+- `--env-file PATH` flag and `ZTB_ENV_FILE` variable: read settings from a file of your choice instead of `./.env`, for example when a client starts the server with `uvx --from git+https://github.com/sbchr90/ztb-mcp@<tag>`. A named file that is missing or unreadable stops the server at startup. The README shows how to register a pinned `uvx` install in Claude Code and Codex without secrets in the client config.
+
 ### Changed
 - **Breaking:** `--transport streamable-http` refuses to start unless `ZTB_MCP_HTTP_TOKEN` is set to a token of at least 32 characters. Clients must send it as `Authorization: Bearer <token>`; the README shows how to register Claude Code and Codex without writing the token into their config files. stdio is unchanged.
 - **Breaking:** `--host` accepts only `127.0.0.1` (the default) or `localhost`. The HTTP transport can no longer be bound to other interfaces.
@@ -17,6 +22,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Security
 - The streamable-http transport now checks a bearer token on every request (`ZTB_MCP_HTTP_TOKEN`, compared in constant time) and answers HTTP 401 without it. It also only accepts the `Host` values `127.0.0.1:<port>` and `localhost:<port>` and browser `Origin`s on exactly those, which blocks DNS-rebinding attacks from web pages.
+- Built packages (sdist and wheel) exclude `.env*` files, certificates and keys, `swagger.json`, `protocols/`, `certs/` and `.claude/` even when they sit inside the source tree, and a test checks both archives against an allowlist.
 
 ## [0.6.0] - 2026-12-27
 

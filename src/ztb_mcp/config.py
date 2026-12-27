@@ -1,5 +1,8 @@
 """Server configuration, read from environment variables or a local .env file."""
 
+import os
+from pathlib import Path
+
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -41,3 +44,46 @@ class Settings(BaseSettings):
         if not value.startswith(("https://", "http://")):
             raise ValueError("ZTB_API_URL must start with https://")
         return value
+
+
+ENV_FILE_VAR = "ZTB_ENV_FILE"
+
+
+class ConfigFileError(Exception):
+    """An explicitly named env file is missing or unreadable. The message names the path only."""
+
+
+def env_file_path(cli_value: str | None = None) -> tuple[Path, bool]:
+    """The env file to read and whether it was named explicitly.
+
+    Order: the --env-file flag, then the ZTB_ENV_FILE environment variable, then `.env` in the working
+    directory (optional, as before). An explicit path must exist and be readable: under `uvx` the
+    working directory is wherever the MCP client starts the process, so a silent fallback would hide
+    a typo behind "missing ZTB_API_KEY".
+    """
+    named = (cli_value or "").strip() or os.environ.get(ENV_FILE_VAR, "").strip()
+    if not named:
+        return Path(".env"), False
+    return Path(named).expanduser(), True
+
+
+def load_settings(cli_value: str | None = None) -> Settings:
+    """Build Settings from the environment plus the env file chosen by `env_file_path()`.
+
+    Raises ConfigFileError for an explicit env file that can't be read, and pydantic's
+    ValidationError for missing or invalid settings.
+    """
+    path, explicit = env_file_path(cli_value)
+    if explicit:
+        if not path.exists():
+            raise ConfigFileError(f"env file not found: {path}")
+        if not path.is_file():
+            raise ConfigFileError(f"env file is not a regular file: {path}")
+        try:
+            with path.open("rb"):
+                pass
+        except OSError as exc:
+            raise ConfigFileError(
+                f"env file not readable: {path} ({exc.strerror or type(exc).__name__})"
+            ) from None
+    return Settings(_env_file=path)
