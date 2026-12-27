@@ -111,6 +111,7 @@ It prints only the tenant name, the token's lifetime and HTTP status codes, neve
 | `ZTB_TIMEOUT` | `30` | HTTP timeout in seconds |
 | `ZTB_VERIFY_TLS` | `true` | TLS certificate verification. Leave it on. |
 | `ZTB_CA_BUNDLE` | *(unset)* | PEM file of extra CAs to trust in addition to the default trust store, e.g. a Zscaler root CA inside Docker or CI |
+| `ZTB_MCP_HTTP_TOKEN` | *(unset)* | Bearer token for the streamable-http transport, which won't start without one (at least 32 characters). Not used on stdio. See [Transports](#transports) |
 
 The server reads `.env` from its working directory. The client commands below start it with `uv run --directory <repo>`, so `.env` is found wherever the client runs.
 
@@ -149,7 +150,45 @@ uv run ztb-mcp                                       # stdio (default), used by 
 uv run ztb-mcp --transport streamable-http --port 8000
 ```
 
-The HTTP transport has **no authentication yet** and binds to `127.0.0.1` by default. Don't expose it on other interfaces or through a tunnel.
+stdio is the recommended transport: only the client that started the server can talk to it. Use streamable-http only if your client needs it.
+
+**streamable-http** listens on `127.0.0.1` only (`--host` accepts `127.0.0.1` or `localhost`, nothing else) and protects every request in two ways:
+- **Bearer token.** Each request needs `Authorization: Bearer <token>` with the value of `ZTB_MCP_HTTP_TOKEN`. The server refuses to start without one, or with one shorter than 32 characters. A wrong or missing token gets HTTP 401 with no detail. Generate a token and add it to `.env`:
+  ```sh
+  echo "ZTB_MCP_HTTP_TOKEN=$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')" >> .env
+  ```
+- **Host and Origin checks** against DNS rebinding: the `Host` header must be `127.0.0.1:<port>` or `localhost:<port>` (else HTTP 421), and a browser `Origin` must be `http://127.0.0.1:<port>` or `http://localhost:<port>` (else HTTP 403).
+
+Don't expose the port on other interfaces, through a tunnel, a reverse proxy or a container port mapping.
+
+To register the HTTP server without writing the token into a client config file, have the client read it from an environment variable. Export it in the shell you start the client from (this reads `.env` without printing the value):
+```sh
+export ZTB_MCP_HTTP_TOKEN="$(sed -n 's/^ZTB_MCP_HTTP_TOKEN=//p' /path/to/ztb-mcp/.env)"
+```
+
+- **Claude Code** expands `${VAR}` in the `headers` of a `.mcp.json` file ([docs](https://code.claude.com/docs/en/mcp)), so this file holds only the variable's name:
+  ```json
+  {
+    "mcpServers": {
+      "ztb-http": {
+        "type": "http",
+        "url": "http://127.0.0.1:8000/mcp",
+        "headers": { "Authorization": "Bearer ${ZTB_MCP_HTTP_TOKEN}" }
+      }
+    }
+  }
+  ```
+  Don't use `claude mcp add --header "Authorization: Bearer <token>"`: it stores the token in plain text.
+- **Codex** reads a bearer token from a named environment variable:
+  ```sh
+  codex mcp add ztb-http --url http://127.0.0.1:8000/mcp --bearer-token-env-var ZTB_MCP_HTTP_TOKEN
+  ```
+  or in `~/.codex/config.toml`:
+  ```toml
+  [mcp_servers.ztb-http]
+  url = "http://127.0.0.1:8000/mcp"
+  bearer_token_env_var = "ZTB_MCP_HTTP_TOKEN"
+  ```
 
 ## Write tools (opt-in)
 
@@ -297,7 +336,7 @@ Notes:
 - `-i` is required and `-t` must not be used: a terminal (TTY) corrupts the stdio protocol.
 - `ZTB_CA_BUNDLE` adds the CA to the container's default trust store, so the same command also works when traffic isn't inspected.
 - Values passed with `--env-file` are visible to `docker inspect` while the container runs. Anyone who can do that can also read `.env`, so this doesn't widen access, but don't run the server on a shared Docker host.
-- The HTTP transport isn't supported in the container. Don't add `-p` or `--transport streamable-http`: it has no authentication yet.
+- The HTTP transport isn't supported in the container. Don't add `-p` or `--transport streamable-http`: it must stay on the host's loopback interface.
 
 ## Security
 
@@ -306,6 +345,7 @@ Notes:
 - **Excluded endpoints:** login, API-key, terminal-session and certificate-download endpoints are deliberately not exposed as tools.
 - **Input validation:** IDs are checked before they are placed in a request URL, so a crafted ID can't redirect a request to another endpoint.
 - **Secrets stay local:** the API key lives only in the git-ignored `.env` and is never logged.
+- **HTTP transport:** loopback only, a required bearer token (compared in constant time, never logged) and Host/Origin checks against DNS rebinding; see [Transports](#transports).
 
 ## Development
 
@@ -353,7 +393,7 @@ To add a tool:
 - More write tools, using the same opt-in and confirmation model, once their contracts are verified live: OSPF, templates, policy-module site assignment, device attributes and tags. Gateway-level upgrades and a configuration history wait for ZTB API support.
 - Live verification of the EXPERIMENTAL cluster upgrade tool.
 - MCP prompts and resources.
-- Authentication for the HTTP transport, and `uvx` packaging. (A local Docker image is done: see [Run with Docker](#run-with-docker).)
+- MCP authorization (OAuth) for the HTTP transport, and `uvx` packaging. (A local Docker image is done: see [Run with Docker](#run-with-docker).)
 
 ## Contributing
 

@@ -18,7 +18,7 @@ uv run ruff format . && uv run ruff check --fix .   # format BEFORE check: line 
 uv run ztb-mcp                             # run the server on stdio
 uv run ztb-mcp --version                   # version comes from pyproject.toml only
 uv run ztb-mcp --enable-write-tools triage # opt-in write tools: group or tool names, comma-separated (no "all")
-uv run ztb-mcp --transport streamable-http --port 8000   # localhost only, no auth layer yet
+uv run ztb-mcp --transport streamable-http --port 8000   # loopback only; needs ZTB_MCP_HTTP_TOKEN in .env
 uv run python scripts/check_auth.py        # live login + header probe (prints no secrets)
 uv run python scripts/tool_protocol.py     # live I/O protocol of all tools -> protocols/<date>.md (git-ignored, real tenant data)
 uv run python scripts/find_endpoint.py /api/v3/device -v  # search swagger.json: params + response fields
@@ -87,7 +87,11 @@ Config comes from `.env` (see `.env.example`): `ZTB_API_URL`, `ZTB_API_KEY`, opt
 - **Unknown tool arguments:** the SDK silently ignores arguments a tool doesn't have (`ArgModelBase` has no `extra="forbid"`). Write tools reject them: `WriteOptions.reject_unknown_arguments` compares the raw `ctx.request_context.params["arguments"]` with the tool's signature. Read tools still ignore them, which is a known limitation and harmless there.
 - **Audit events** are one JSON line per write call on the `ztb_mcp.audit` logger: `ts`, `operation_id`, `tenant_ref`, `tool`, `method`, `path`, `targets`, `plan_id` and `phase`, never a body or API text. `server.configure_audit_logging()` gives that logger its own stderr handler, so `--log-level` can't silence it.
 - **TLS:** verification stays on. A certificate error means a trust-store problem, not a reason for `verify=False`: use `truststore`, or `ZTB_CA_BUNDLE`. `ZTB_VERIFY_TLS=false` is for short local debugging only and never goes into committed config or docs.
-- **streamable-http has no authentication layer yet.** It binds to `127.0.0.1` only. Never bind it to `0.0.0.0` or expose it through a tunnel, reverse proxy or container port mapping until MCP authorization and host/origin checks are in place.
+- **streamable-http is loopback only, token-protected and Host/Origin-checked** (`http_auth.py`, tests in `tests/test_http_auth.py`).
+  - Binds to `127.0.0.1` (`--host` accepts only `127.0.0.1`/`localhost`). Never add a way to bind `0.0.0.0` or another interface, and never expose it through a tunnel, reverse proxy or container port mapping: that is the user's decision and needs real MCP authorization (OAuth) first.
+  - Every request needs `Authorization: Bearer <ZTB_MCP_HTTP_TOKEN>`: a `SecretStr` from `.env` or the environment, never a CLI flag, at least 32 printable characters. Without a valid token the server refuses to start; errors name only its shape. It goes through the SDK's auth path (`auth=AuthSettings(...)` + `StaticTokenVerifier`, `hmac.compare_digest`), with `resource_server_url=None`, so no OAuth metadata is served; `AccessToken.token` is a placeholder, never the token.
+  - `TransportSecuritySettings` allows only Host `127.0.0.1:<port>`/`localhost:<port>` (else 421) and the same two `http://` Origins (else 403). Don't widen it with `:*` port wildcards, which the SDK's default uses.
+  - Client docs register the token by env-var reference only (`${ZTB_MCP_HTTP_TOKEN}` in `.mcp.json` headers, Codex `bearer_token_env_var`), never as a literal header.
 - **Docker:** the image is stdio-only. No `EXPOSE`, never run it with `-p` or the HTTP transport. `.dockerignore` is an allowlist: don't turn it into a denylist, because `.env`, `swagger.json`, `protocols/` and `certs/` must never reach the build context. CA certificates enter the build only as a BuildKit secret (`--secret id=zscaler_ca`), never via `COPY` or `ARG`.
 - **Dependencies:** add them only with `uv add` and commit `uv.lock`. Prefer well-known packages and review what a new dependency pulls in.
 

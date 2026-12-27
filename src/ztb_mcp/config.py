@@ -18,8 +18,13 @@ class Settings(BaseSettings):
         description="Path to a PEM file of extra CAs to trust in addition to the OS trust store "
         "(e.g. the Zscaler root CA inside Docker/CI)",
     )
+    mcp_http_token: SecretStr | None = Field(
+        default=None,
+        description="Bearer token clients must send to the streamable-http transport (required for it, "
+        "unused on stdio). Env var ZTB_MCP_HTTP_TOKEN",
+    )
 
-    @field_validator("api_url", "api_key", mode="before")
+    @field_validator("api_url", "api_key", "mcp_http_token", mode="before")
     @classmethod
     def _strip_quotes(cls, value: object) -> object:
         # `docker run --env-file` passes KEY="value" with the quotes; dotenv parsing does not.

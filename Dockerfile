@@ -52,5 +52,5 @@ ENV PATH="/app/.venv/bin:$PATH" \
 WORKDIR /app
 USER ztb
 
-# stdio only: no EXPOSE. The HTTP transport has no auth layer and must not be published from a container.
+# stdio only: no EXPOSE. The HTTP transport is loopback-only and must not be published from a container.
 ENTRYPOINT ["ztb-mcp"]

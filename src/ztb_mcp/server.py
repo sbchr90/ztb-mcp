@@ -7,7 +7,7 @@ import logging
 import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import TextIO
+from typing import Any, TextIO
 
 import httpx
 from mcp.server.mcpserver import MCPServer
@@ -16,6 +16,7 @@ from pydantic import ValidationError
 from . import __version__
 from .client import ZTBClient
 from .config import Settings
+from .http_auth import LOOPBACK_HOSTS, HttpConfigError, HttpSecurity, http_security
 from .tools import register_all
 from .tools._common import AppContext
 from .tools.write import GROUPS, register_write, resolve
@@ -45,10 +46,12 @@ def build_server(
     http_transport: httpx.AsyncBaseTransport | None = None,
     write_tools: frozenset[str] = frozenset(),
     write_confirmation: Confirmation = "elicit",
+    http: HttpSecurity | None = None,
 ) -> MCPServer:
     """Create the MCP server. `http_transport` lets tests swap in a mocked ZTB API.
 
     `write_tools` names the write tools to register (none by default; see tools.write.resolve).
+    `http` turns on bearer-token authentication for the streamable-http app (see http_auth).
     """
 
     @asynccontextmanager
@@ -57,11 +60,19 @@ def build_server(
             yield AppContext(client=client)
 
     instructions = INSTRUCTIONS + (WRITE_NOTE if write_tools else READ_ONLY_NOTE)
-    mcp = MCPServer(name="ztb", version=__version__, instructions=instructions, lifespan=lifespan)
+    auth: dict[str, Any] = {}
+    if http is not None:
+        auth = {"auth": http.auth_settings(), "token_verifier": http.token_verifier()}
+    mcp = MCPServer(name="ztb", version=__version__, instructions=instructions, lifespan=lifespan, **auth)
     logging.getLogger("httpx").setLevel(logging.WARNING)  # it logs every request URL at INFO
     register_all(mcp)
     register_write(mcp, write_tools, write_confirmation)
     return mcp
+
+
+def http_app_options(http: HttpSecurity) -> dict[str, Any]:
+    """Options for MCPServer.streamable_http_app()/run(): the bind host and the Host/Origin allowlist."""
+    return {"host": http.host, "transport_security": http.transport_security()}
 
 
 def configure_audit_logging(stream: TextIO | None = None) -> None:
@@ -80,7 +91,12 @@ def main() -> None:
         description="MCP server for the Zscaler Zero Trust Branch (ZTB) API (read-only by default).",
     )
     parser.add_argument("--transport", choices=["stdio", "streamable-http"], default="stdio")
-    parser.add_argument("--host", default="127.0.0.1", help="streamable-http only")
+    parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        choices=LOOPBACK_HOSTS,
+        help="streamable-http only. Loopback only: the HTTP transport must not be exposed",
+    )
     parser.add_argument("--port", type=int, default=8000, help="streamable-http only")
     parser.add_argument("--log-level", default="INFO")
     parser.add_argument(
@@ -115,17 +131,26 @@ def main() -> None:
         missing = ", ".join("ZTB_" + str(e["loc"][0]).upper() for e in exc.errors())
         sys.exit(f"ztb-mcp: invalid or missing configuration: {missing}. See .env.example.")
 
+    http = None
+    if args.transport == "streamable-http":
+        try:
+            http = http_security(settings.mcp_http_token, args.host, args.port)
+        except HttpConfigError as exc:
+            sys.exit(f"ztb-mcp: {exc}")
+
     if write_tools:
         logging.getLogger("ztb_mcp").warning(
             "Write tools enabled (%s confirmation): %s",
             args.write_confirmation,
             ", ".join(sorted(write_tools)),
         )
-    mcp = build_server(settings, write_tools=write_tools, write_confirmation=args.write_confirmation)
-    if args.transport == "stdio":
+    mcp = build_server(
+        settings, write_tools=write_tools, write_confirmation=args.write_confirmation, http=http
+    )
+    if http is None:
         mcp.run()
     else:
-        mcp.run("streamable-http", host=args.host, port=args.port)
+        mcp.run("streamable-http", port=http.port, **http_app_options(http))
 
 
 if __name__ == "__main__":

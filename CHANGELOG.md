@@ -8,10 +8,15 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Changed
+- **Breaking:** `--transport streamable-http` refuses to start unless `ZTB_MCP_HTTP_TOKEN` is set to a token of at least 32 characters. Clients must send it as `Authorization: Bearer <token>`; the README shows how to register Claude Code and Codex without writing the token into their config files. stdio is unchanged.
+- **Breaking:** `--host` accepts only `127.0.0.1` (the default) or `localhost`. The HTTP transport can no longer be bound to other interfaces.
 - `ztb_switchover_ha` is no longer EXPERIMENTAL: it was tested on a live HA cluster. ZTB swaps the roles within about a minute, so the tool now waits up to about 90 seconds for the new roles and reports `verified` (with `reads` in the evidence) instead of `accepted` straight away.
 
 ### Fixed
 - The changelog date of 0.6.0 (it was released on 2026-12-27).
+
+### Security
+- The streamable-http transport now checks a bearer token on every request (`ZTB_MCP_HTTP_TOKEN`, compared in constant time) and answers HTTP 401 without it. It also only accepts the `Host` values `127.0.0.1:<port>` and `localhost:<port>` and browser `Origin`s on exactly those, which blocks DNS-rebinding attacks from web pages.
 
 ## [0.6.0] - 2026-12-27
 
