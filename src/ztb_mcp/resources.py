@@ -25,6 +25,7 @@ ID_SOURCES: dict[str, tuple[tuple[str, ...], str]] = {
     "gateway_id": (("ztb_list_gateways", "ztb_get_site"), "UUID"),
     "gateway_name": (("ztb_list_gateways",), ""),
     "interface_name": (("ztb_list_gateway_interfaces",), "per gateway"),
+    "interface_id": (("ztb_list_gateway_interfaces",), "the interface's `id`, per gateway"),
     "network_id": (("ztb_list_networks",), "the API's name for a VLAN"),
     "route_id": (("ztb_list_static_routes",), "the route's `id`"),
     "bgp_id": (("ztb_list_bgp_peers",), "empty for peers the API can't change"),
